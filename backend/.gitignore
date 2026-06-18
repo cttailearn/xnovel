@@ -1,0 +1,18 @@
+# uv / Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local SQLite database
+*.db
+*.db-journal
+
+# Environment
+.env
+!.env.example
+
+# IDE
+.idea/
+.vscode/

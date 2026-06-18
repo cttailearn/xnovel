@@ -1,0 +1,21 @@
+# Vite / Node
+node_modules/
+dist/
+.vite/
+*.local
+
+# Env
+.env
+.env.*.local
+!.env.example
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor
+.idea/
+.vscode/
+.DS_Store
