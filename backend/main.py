@@ -35,7 +35,9 @@ DB_PATH = _resolve_db_path(os.getenv("DB_PATH", "app.db"))
 from core.config import DB_PATH as CORE_DB_PATH  # noqa: E402
 from core.db import get_connection, init_db  # noqa: E402
 from api.model_configs import router as models_router  # noqa: E402
-from api.providers import router as providers_router  # noqa: E402
+from api.novels import router as novels_router  # noqa: E402
+from api.extraction import router as extraction_router  # noqa: E402
+from api.skills import router as skills_router  # noqa: E402
 
 
 @asynccontextmanager
@@ -55,10 +57,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount the model-configuration routers at the root so they remain
+# Mount the model-configuration router at the root so it remains
 # compatible with the Vite /api → '' rewrite used by the dev server.
-app.include_router(providers_router)
 app.include_router(models_router)
+
+# Mount the novel module router (upload, chapter parsing, reading, edit, search).
+app.include_router(novels_router)
+
+# 提取模块（ETL 流程：小说 → MD 素材库）
+app.include_router(extraction_router)
+
+# 使用模块（Skills 引擎：素材库 → 创作输出）
+app.include_router(skills_router)
 
 
 class HealthResponse(BaseModel):

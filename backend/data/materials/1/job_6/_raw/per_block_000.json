@@ -1,0 +1,11 @@
+{
+  "block_index": 0,
+  "chapter_range": "前言 - 第004章卑微的没有一丝尊严",
+  "summary": "（抽取失败：触发限流 HTTP 429: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)\"},\"request_id\":\"068988fc45c76cc2f117a4f5cfd6453c\"}）",
+  "new_characters": [],
+  "key_events": [],
+  "world_building": [],
+  "highlight_scenes": [],
+  "language_samples": [],
+  "_error": "触发限流 HTTP 429: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)\"},\"request_id\":\"068988fc45c76cc2f117a4f5cfd6453c\"}"
+}

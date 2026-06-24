@@ -1,91 +1,19 @@
 <template>
   <div class="model-config">
-    <!-- ============================== Providers ============================== -->
-    <section class="card">
-      <header class="section-head">
-        <div>
-          <h2>模型提供商</h2>
-          <p class="muted">支持 OpenAI / Anthropic 标准接口，以及自定义 HTTP 提供商（用于图像、视频、音频等模型）。</p>
-        </div>
-        <div class="section-head__actions">
-          <button class="btn btn--ghost" type="button" :disabled="loading" @click="refreshAll">
-            {{ loading ? "加载中…" : "刷新" }}
-          </button>
-          <button class="btn btn--primary" type="button" @click="openCreateProvider">
-            + 新增提供商
-          </button>
-        </div>
-      </header>
-
-      <div class="filter-row">
-        <label>
-          <span>类型</span>
-          <select v-model="providerFilter">
-            <option value="">全部</option>
-            <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="custom_http">自定义 HTTP</option>
-          </select>
-        </label>
-        <label class="checkbox">
-          <input type="checkbox" v-model="enabledOnly" />
-          <span>仅显示已启用</span>
-        </label>
-        <span class="muted">共 {{ filteredProviders.length }} 条</span>
-      </div>
-
-      <div v-if="filteredProviders.length === 0" class="empty">
-        <p>暂无提供商，点击「新增提供商」开始配置。</p>
-      </div>
-
-      <div v-else class="provider-list">
-        <article
-          v-for="p in filteredProviders"
-          :key="p.id"
-          class="provider-card"
-          :class="{ 'provider-card--active': selectedProviderId === p.id }"
-          @click="selectProvider(p.id)"
-        >
-          <div class="provider-card__head">
-            <div class="provider-card__title">
-              <h3>{{ p.name }}</h3>
-              <span class="type-pill" :data-type="p.provider_type">
-                {{ providerTypeLabel(p.provider_type) }}
-              </span>
-              <span class="status-pill" :data-state="p.enabled ? 'on' : 'off'">
-                {{ p.enabled ? "已启用" : "已停用" }}
-              </span>
-            </div>
-            <div class="provider-card__actions" @click.stop>
-              <button class="btn btn--ghost btn--sm" @click="testProvider(p)">测试连接</button>
-              <button class="btn btn--ghost btn--sm" @click="openEditProvider(p)">编辑</button>
-              <button class="btn btn--danger btn--sm" @click="confirmDeleteProvider(p)">删除</button>
-            </div>
-          </div>
-          <dl class="kv">
-            <dt>Base URL</dt><dd>{{ p.base_url || "—" }}</dd>
-            <dt>API Key</dt><dd>{{ p.api_key_masked || "未设置" }}</dd>
-            <dt>关联模型</dt><dd>{{ countByProvider[p.id] || 0 }} 个</dd>
-            <dt>备注</dt><dd>{{ p.remark || "—" }}</dd>
-          </dl>
-        </article>
-      </div>
-    </section>
-
-    <!-- ================================ Models ================================ -->
-    <section class="card">
-      <header class="section-head">
+    <div class="card">
+      <header class="card__head">
         <div>
           <h2>模型配置</h2>
-          <p class="muted">同一提供商可挂接多个模型（LLM / 图像 / 视频 / 音频 / 嵌入 / 多模态）。</p>
+          <p class="muted">
+            每个模型独立保存展示名、连接名称、连接 URL/API Key、接口协议与模型类型。
+            接口类型为自定义 HTTP 时，需要额外配置请求头。
+          </p>
         </div>
-        <div class="section-head__actions">
-          <button
-            class="btn btn--primary"
-            type="button"
-            :disabled="providers.length === 0"
-            @click="openCreateModel"
-          >
+        <div class="card__actions">
+          <button class="btn btn--ghost btn--sm" type="button" :disabled="loading" @click="refreshAll">
+            {{ loading ? "加载中…" : "↻ 刷新" }}
+          </button>
+          <button class="btn btn--primary btn--sm" type="button" @click="openCreateModel">
             + 新增模型
           </button>
         </div>
@@ -93,7 +21,16 @@
 
       <div class="filter-row">
         <label>
-          <span>类型</span>
+          <span>接口类型</span>
+          <select v-model="providerFilter">
+            <option value="">全部</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="custom_http">自定义 HTTP</option>
+          </select>
+        </label>
+        <label>
+          <span>模型类型</span>
           <select v-model="modelFilter">
             <option value="">全部</option>
             <option value="llm">大语言模型</option>
@@ -105,47 +42,49 @@
           </select>
         </label>
         <label class="checkbox">
-          <input type="checkbox" v-model="modelEnabledOnly" />
+          <input type="checkbox" v-model="enabledOnly" />
           <span>仅显示已启用</span>
         </label>
-        <span class="muted">共 {{ filteredModels.length }} 条</span>
+        <span class="muted" style="margin-left: auto;">共 {{ modelsArray.length }} 条</span>
       </div>
 
-      <div v-if="filteredModels.length === 0" class="empty">
-        <p>{{ providers.length === 0 ? "请先创建一个提供商。" : "当前过滤条件下没有模型。" }}</p>
+      <div v-if="modelsArray.length === 0" class="empty">
+        <p>暂无模型，点击「新增模型」开始配置。</p>
       </div>
 
       <div v-else class="model-table-wrap">
         <table class="model-table">
           <thead>
             <tr>
-              <th>名称</th>
+              <th style="width: 56px;">id</th>
+              <th>名称（展示）</th>
+              <th>连接名称</th>
+              <th>接口</th>
               <th>类型</th>
-              <th>模型 ID</th>
-              <th>提供商</th>
-              <th>状态</th>
-              <th>默认</th>
-              <th>请求路径</th>
+              <th style="width: 80px;">状态</th>
+              <th style="width: 60px;">默认</th>
               <th class="actions-col">操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="m in filteredModels" :key="m.id">
+            <tr v-for="m in modelsArray" :key="m.id">
+              <td><span class="muted">#{{ m.id }}</span></td>
               <td>
                 <div class="model-name">
                   <strong>{{ m.name }}</strong>
                   <span v-if="m.remark" class="muted">{{ m.remark }}</span>
                 </div>
               </td>
+              <td><code>{{ m.model_name }}</code></td>
+              <td>
+                <span class="type-pill" :data-type="m.provider_type">
+                  {{ providerTypeLabel(m.provider_type) }}
+                </span>
+              </td>
               <td>
                 <span class="type-pill" :data-type="m.model_type">
                   {{ modelTypeLabel(m.model_type) }}
                 </span>
-              </td>
-              <td><code>{{ m.model_name }}</code></td>
-              <td>
-                <span v-if="m.provider_name">{{ m.provider_name }}</span>
-                <span v-else class="muted">已删除</span>
               </td>
               <td>
                 <span class="status-pill" :data-state="m.enabled ? 'on' : 'off'">
@@ -163,129 +102,61 @@
                   <span class="switch__track"></span>
                 </label>
               </td>
-              <td>
-                <code v-if="m.request_path">{{ m.request_path }}</code>
-                <span v-else class="muted">—</span>
-              </td>
               <td class="actions-col">
-                <button class="btn btn--ghost btn--sm" @click="testModel(m)">测试</button>
-                <button class="btn btn--ghost btn--sm" @click="openEditModel(m)">编辑</button>
-                <button class="btn btn--danger btn--sm" @click="confirmDeleteModel(m)">删除</button>
+                <button class="btn btn--ghost btn--xs" @click="testModel(m)">测试</button>
+                <button class="btn btn--ghost btn--xs" @click="openEditModel(m)">编辑</button>
+                <button class="btn btn--danger btn--xs" @click="confirmDeleteModel(m)">删除</button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
-    </section>
-
-    <!-- ================================ Modals ================================ -->
-    <div v-if="providerModal.open" class="modal" @click.self="closeProviderModal">
-      <div class="modal__panel">
-        <header class="modal__head">
-          <h3>{{ providerModal.id ? "编辑提供商" : "新增提供商" }}</h3>
-          <button class="modal__close" type="button" @click="closeProviderModal">×</button>
-        </header>
-        <form class="form" @submit.prevent="submitProvider">
-          <div class="form-grid">
-            <label class="field">
-              <span>名称 *</span>
-              <input v-model.trim="providerModal.form.name" maxlength="64" required />
-            </label>
-            <label class="field">
-              <span>类型 *</span>
-              <select v-model="providerModal.form.provider_type" required>
-                <option value="openai">OpenAI（兼容）</option>
-                <option value="anthropic">Anthropic</option>
-                <option value="custom_http">自定义 HTTP（图像/视频/音频）</option>
-              </select>
-            </label>
-            <label class="field field--wide">
-              <span>Base URL</span>
-              <input
-                v-model.trim="providerModal.form.base_url"
-                :placeholder="baseUrlPlaceholder"
-                maxlength="512"
-              />
-              <small class="muted">{{ baseUrlHint }}</small>
-            </label>
-            <label class="field field--wide">
-              <span>API Key</span>
-              <div class="api-key-row">
-                <input
-                  :type="providerModal.showKey ? 'text' : 'password'"
-                  v-model="providerModal.form.api_key"
-                  maxlength="512"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <button
-                  type="button"
-                  class="btn btn--ghost btn--sm"
-                  @click="providerModal.showKey = !providerModal.showKey"
-                >
-                  {{ providerModal.showKey ? "隐藏" : "显示" }}
-                </button>
-              </div>
-            </label>
-            <label class="field field--wide">
-              <span>备注</span>
-              <input v-model.trim="providerModal.form.remark" maxlength="512" />
-            </label>
-            <label class="checkbox field--wide">
-              <input type="checkbox" v-model="providerModal.form.enabled" />
-              <span>启用该提供商</span>
-            </label>
-            <label class="field field--wide">
-              <span>自定义请求头（JSON 对象，可选）</span>
-              <textarea
-                v-model="providerModal.form.extra_headers_text"
-                rows="3"
-                spellcheck="false"
-                placeholder='{"X-Org": "demo"}'
-              ></textarea>
-              <small v-if="providerModal.errors.extra_headers" class="error">{{ providerModal.errors.extra_headers }}</small>
-            </label>
-            <label class="field field--wide">
-              <span>扩展配置（JSON 对象，可选）</span>
-              <textarea
-                v-model="providerModal.form.extra_config_text"
-                rows="3"
-                spellcheck="false"
-                placeholder='{"region": "us-east-1"}'
-              ></textarea>
-              <small v-if="providerModal.errors.extra_config" class="error">{{ providerModal.errors.extra_config }}</small>
-            </label>
-          </div>
-          <div class="modal__actions">
-            <button type="button" class="btn btn--ghost" @click="testProviderModal">
-              测试连接
-            </button>
-            <span class="grow"></span>
-            <button type="button" class="btn btn--ghost" @click="closeProviderModal">取消</button>
-            <button type="submit" class="btn btn--primary" :disabled="providerModal.saving">
-              {{ providerModal.saving ? "保存中…" : "保存" }}
-            </button>
-          </div>
-          <div v-if="providerModal.testResult" class="test-result" :data-ok="providerModal.testResult.ok">
-            <strong>{{ providerModal.testResult.ok ? "连接成功" : "连接失败" }}</strong>
-            <span class="muted">HTTP {{ providerModal.testResult.status_code ?? "—" }} · {{ providerModal.testResult.elapsed_ms }} ms</span>
-            <p v-if="providerModal.testResult.message">{{ providerModal.testResult.message }}</p>
-          </div>
-        </form>
-      </div>
     </div>
 
+    <!-- =========================== Modal =========================== -->
     <div v-if="modelModal.open" class="modal" @click.self="closeModelModal">
       <div class="modal__panel">
         <header class="modal__head">
           <h3>{{ modelModal.id ? "编辑模型" : "新增模型" }}</h3>
           <button class="modal__close" type="button" @click="closeModelModal">×</button>
         </header>
-        <form class="form" @submit.prevent="submitModel">
+        <form class="modal__form" @submit.prevent="submitModel">
           <div class="form-grid">
             <label class="field">
-              <span>名称 *</span>
-              <input v-model.trim="modelModal.form.name" maxlength="64" required />
+              <span>model_id</span>
+              <input
+                v-if="modelModal.id"
+                :value="modelModal.id"
+                disabled
+              />
+              <input v-else value="(新建后自动分配)" disabled />
+            </label>
+            <label class="field">
+              <span>模型名称（展示）*</span>
+              <input
+                v-model.trim="modelModal.form.name"
+                maxlength="64"
+                required
+                placeholder="例如 我的 GPT-4o"
+              />
+            </label>
+            <label class="field field--wide">
+              <span>模型连接名称（连接模型）*</span>
+              <input
+                v-model.trim="modelModal.form.model_name"
+                maxlength="128"
+                required
+                placeholder="远端模型 ID，例如 gpt-4o、claude-3-5-sonnet-20241022"
+              />
+            </label>
+            <label class="field">
+              <span>接口类型 *</span>
+              <select v-model="modelModal.form.provider_type" required>
+                <option value="openai">OpenAI（兼容）</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="custom_http">自定义 HTTP</option>
+              </select>
+              <small class="muted">决定调用所使用的 API 协议规范</small>
             </label>
             <label class="field">
               <span>模型类型 *</span>
@@ -298,40 +169,80 @@
                 <option value="multimodal">多模态</option>
               </select>
             </label>
-            <label class="field">
-              <span>提供商 *</span>
-              <select v-model.number="modelModal.form.provider_id" required>
-                <option v-for="p in providers" :key="p.id" :value="p.id">
-                  {{ p.name }}（{{ providerTypeLabel(p.provider_type) }}）
-                </option>
-              </select>
-            </label>
-            <label class="field">
-              <span>远端模型 ID *</span>
+            <label class="field field--wide">
+              <span>模型连接 URL（base_url）</span>
               <input
-                v-model.trim="modelModal.form.model_name"
-                maxlength="128"
-                required
-                placeholder="例如 gpt-4o、claude-3-5-sonnet-20241022、sdxl-1.0"
+                v-model.trim="modelModal.form.base_url"
+                :placeholder="baseUrlPlaceholder"
+                maxlength="512"
               />
+              <small class="muted">{{ baseUrlHint }}</small>
+            </label>
+            <label class="field field--wide">
+              <span>模型连接 Key（api_key）</span>
+              <div class="api-key-row">
+                <input
+                  :type="modelModal.showKey ? 'text' : 'password'"
+                  v-model="modelModal.form.api_key"
+                  maxlength="512"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button
+                  type="button"
+                  class="btn btn--ghost btn--sm"
+                  @click="modelModal.showKey = !modelModal.showKey"
+                >
+                  {{ modelModal.showKey ? "隐藏" : "显示" }}
+                </button>
+              </div>
             </label>
             <label class="field field--wide">
               <span>自定义请求路径</span>
               <input
                 v-model.trim="modelModal.form.request_path"
                 maxlength="256"
-                placeholder="仅自定义 HTTP 提供商使用，例如 /sdapi/v1/txt2img"
+                placeholder="仅自定义 HTTP 接口使用，例如 /sdapi/v1/txt2img"
               />
+              <small class="muted">仅 custom_http 接口类型生效</small>
             </label>
             <label class="field field--wide">
-              <span>参数（JSON 对象，可选）</span>
+              <span>自定义请求头（JSON 对象）</span>
+              <textarea
+                v-model="modelModal.form.extra_headers_text"
+                rows="3"
+                spellcheck="false"
+                placeholder='{"X-Org": "demo"}'
+              ></textarea>
+              <small class="muted">custom_http 接口类型必填，openai/anthropic 可选</small>
+              <small v-if="modelModal.errors.extra_headers" class="error">
+                {{ modelModal.errors.extra_headers }}
+              </small>
+            </label>
+            <label class="field field--wide">
+              <span>推理参数（JSON 对象）</span>
               <textarea
                 v-model="modelModal.form.parameters_text"
                 rows="3"
                 spellcheck="false"
                 placeholder='{"temperature": 0.7, "max_tokens": 2048}'
               ></textarea>
-              <small v-if="modelModal.errors.parameters" class="error">{{ modelModal.errors.parameters }}</small>
+              <small class="muted">仅 openai/anthropic 生效</small>
+              <small v-if="modelModal.errors.parameters" class="error">
+                {{ modelModal.errors.parameters }}
+              </small>
+            </label>
+            <label class="field field--wide">
+              <span>扩展配置（JSON 对象，可选）</span>
+              <textarea
+                v-model="modelModal.form.extra_config_text"
+                rows="3"
+                spellcheck="false"
+                placeholder='{"region": "us-east-1"}'
+              ></textarea>
+              <small v-if="modelModal.errors.extra_config" class="error">
+                {{ modelModal.errors.extra_config }}
+              </small>
             </label>
             <label class="field field--wide">
               <span>备注</span>
@@ -343,20 +254,35 @@
             </label>
             <label class="checkbox">
               <input type="checkbox" v-model="modelModal.form.is_default" />
-              <span>设为该类型默认模型</span>
+              <span>设为该模型类型的默认模型</span>
             </label>
           </div>
           <div class="modal__actions">
+            <button type="button" class="btn btn--ghost btn--sm" @click="testModelModal">
+              测试连接
+            </button>
+            <span class="grow"></span>
             <button type="button" class="btn btn--ghost" @click="closeModelModal">取消</button>
-            <button type="submit" class="btn btn--primary" :disabled="modelModal.saving">
+            <button type="submit" class="btn btn--primary btn--sm" :disabled="modelModal.saving">
               {{ modelModal.saving ? "保存中…" : "保存" }}
             </button>
+          </div>
+          <div
+            v-if="modelModal.testResult"
+            class="test-result"
+            :data-ok="modelModal.testResult.ok"
+          >
+            <strong>{{ modelModal.testResult.ok ? "连接成功" : "连接失败" }}</strong>
+            <span class="muted">
+              HTTP {{ modelModal.testResult.status_code ?? "—" }} ·
+              {{ modelModal.testResult.elapsed_ms }} ms
+            </span>
+            <p v-if="modelModal.testResult.message">{{ modelModal.testResult.message }}</p>
           </div>
         </form>
       </div>
     </div>
 
-    <!-- ============================== Toasts ============================== -->
     <div class="toast-stack">
       <transition-group name="toast">
         <div
@@ -376,7 +302,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
-import { ApiError, ModelsApi, ProvidersApi } from "../api/client.js";
+import { ApiError, ModelsApi } from "../api/client.js";
 
 const PROVIDER_TYPES = [
   { value: "openai", label: "OpenAI" },
@@ -392,74 +318,45 @@ const MODEL_TYPES = [
   { value: "multimodal", label: "多模态" },
 ];
 
-function providerTypeLabel(t) {
-  return PROVIDER_TYPES.find((x) => x.value === t)?.label ?? t;
-}
-function modelTypeLabel(t) {
-  return MODEL_TYPES.find((x) => x.value === t)?.label ?? t;
-}
+function providerTypeLabel(t) { return PROVIDER_TYPES.find((x) => x.value === t)?.label ?? t; }
+function modelTypeLabel(t) { return MODEL_TYPES.find((x) => x.value === t)?.label ?? t; }
 
-// ---------------------------------------------------------------------------
-// Reactive state
-// ---------------------------------------------------------------------------
-const providers = ref([]);
-const models = ref([]);
+const models = ref({});
 const loading = ref(false);
 const providerFilter = ref("");
-const enabledOnly = ref(false);
 const modelFilter = ref("");
-const modelEnabledOnly = ref(false);
-const selectedProviderId = ref(null);
+const enabledOnly = ref(false);
 
-const providerModal = reactive({
+const modelModal = reactive({
   open: false,
   id: null,
   saving: false,
   showKey: false,
   testResult: null,
   errors: {},
-  form: blankProviderForm(),
-});
-
-const modelModal = reactive({
-  open: false,
-  id: null,
-  saving: false,
-  errors: {},
   form: blankModelForm(),
 });
 
 const toasts = ref([]);
 
-function blankProviderForm() {
+function blankModelForm() {
   return {
     name: "",
-    provider_type: "openai",
+    model_name: "",
     base_url: "",
     api_key: "",
+    provider_type: "openai",
+    model_type: "llm",
     enabled: true,
+    is_default: false,
+    request_path: "",
     remark: "",
     extra_headers_text: "{}",
+    parameters_text: "{}",
     extra_config_text: "{}",
   };
 }
-function blankModelForm(providerId = null) {
-  return {
-    provider_id: providerId ?? null,
-    name: "",
-    model_type: "llm",
-    model_name: "",
-    request_path: "",
-    enabled: true,
-    is_default: false,
-    remark: "",
-    parameters_text: "{}",
-  };
-}
 
-// ---------------------------------------------------------------------------
-// Toasts
-// ---------------------------------------------------------------------------
 function pushToast(kind, message, title) {
   const id = Date.now() + Math.random();
   toasts.value.push({ id, kind, message, title });
@@ -473,63 +370,37 @@ function toastTitle(t) {
   return { success: "成功", error: "失败", info: "提示" }[t.kind] || "提示";
 }
 
-// ---------------------------------------------------------------------------
-// Data loading
-// ---------------------------------------------------------------------------
-const filteredProviders = computed(() => {
-  return providers.value.filter((p) => {
-    if (providerFilter.value && p.provider_type !== providerFilter.value) return false;
-    if (enabledOnly.value && !p.enabled) return false;
-    return true;
-  });
-});
-
-const filteredModels = computed(() => {
-  return models.value.filter((m) => {
-    if (modelFilter.value && m.model_type !== modelFilter.value) return false;
-    if (modelEnabledOnly.value && !m.enabled) return false;
-    return true;
-  });
-});
-
-const countByProvider = computed(() => {
-  const map = {};
-  for (const m of models.value) {
-    map[m.provider_id] = (map[m.provider_id] || 0) + 1;
-  }
-  return map;
-});
+const modelsArray = computed(() =>
+  Object.values(models.value)
+    .filter((m) => {
+      if (providerFilter.value && m.provider_type !== providerFilter.value) return false;
+      if (modelFilter.value && m.model_type !== modelFilter.value) return false;
+      if (enabledOnly.value && !m.enabled) return false;
+      return true;
+    })
+    .sort((a, b) => a.id - b.id)
+);
 
 const baseUrlPlaceholder = computed(() => {
-  switch (providerModal.form.provider_type) {
-    case "anthropic":
-      return "https://api.anthropic.com";
-    case "openai":
-      return "https://api.openai.com/v1";
-    default:
-      return "http://127.0.0.1:7860";
+  switch (modelModal.form.provider_type) {
+    case "anthropic": return "https://api.anthropic.com";
+    case "openai": return "https://api.openai.com/v1";
+    default: return "http://127.0.0.1:7860";
   }
 });
 const baseUrlHint = computed(() => {
-  switch (providerModal.form.provider_type) {
-    case "openai":
-      return "OpenAI 兼容接口；测试时请求 {base_url}/models";
-    case "anthropic":
-      return "Anthropic 官方接口；测试时请求 {base_url}/v1/models";
-    default:
-      return "自定义 HTTP：测试时直接请求 {base_url}，模型调用使用 request_path";
+  switch (modelModal.form.provider_type) {
+    case "openai": return "OpenAI 兼容接口；测试时请求 {base_url}/chat/completions";
+    case "anthropic": return "Anthropic 官方接口；测试时请求 {base_url}/v1/messages";
+    default: return "自定义 HTTP：测试时按 request_path 请求，连接头使用 extra_headers";
   }
 });
 
 async function refreshAll() {
   loading.value = true;
   try {
-    const [p, m] = await Promise.all([
-      ProvidersApi.list(),
-      ModelsApi.list(),
-    ]);
-    providers.value = p;
-    models.value = m;
+    const data = await ModelsApi.list();
+    models.value = data || {};
   } catch (err) {
     pushToast("error", err.message || "加载失败");
   } finally {
@@ -537,37 +408,37 @@ async function refreshAll() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Provider actions
-// ---------------------------------------------------------------------------
-function openCreateProvider() {
-  providerModal.id = null;
-  providerModal.form = blankProviderForm();
-  providerModal.errors = {};
-  providerModal.testResult = null;
-  providerModal.showKey = false;
-  providerModal.open = true;
+function openCreateModel() {
+  modelModal.id = null;
+  modelModal.form = blankModelForm();
+  modelModal.errors = {};
+  modelModal.testResult = null;
+  modelModal.showKey = false;
+  modelModal.open = true;
 }
-function openEditProvider(p) {
-  providerModal.id = p.id;
-  providerModal.form = {
-    name: p.name,
-    provider_type: p.provider_type,
-    base_url: p.base_url,
-    api_key: p.api_key || "",
-    enabled: p.enabled,
-    remark: p.remark || "",
-    extra_headers_text: safeJsonString(p.extra_headers),
-    extra_config_text: safeJsonString(p.extra_config),
+function openEditModel(m) {
+  modelModal.id = m.id;
+  modelModal.form = {
+    name: m.name,
+    model_name: m.model_name,
+    base_url: m.base_url || "",
+    api_key: m.api_key || "",
+    provider_type: m.provider_type,
+    model_type: m.model_type,
+    enabled: m.enabled,
+    is_default: m.is_default,
+    request_path: m.request_path || "",
+    remark: m.remark || "",
+    extra_headers_text: safeJsonString(m.extra_headers),
+    parameters_text: safeJsonString(m.parameters),
+    extra_config_text: safeJsonString(m.extra_config),
   };
-  providerModal.errors = {};
-  providerModal.testResult = null;
-  providerModal.showKey = false;
-  providerModal.open = true;
+  modelModal.errors = {};
+  modelModal.testResult = null;
+  modelModal.showKey = false;
+  modelModal.open = true;
 }
-function closeProviderModal() {
-  providerModal.open = false;
-}
+function closeModelModal() { modelModal.open = false; }
 
 function parseJsonField(text, fieldName) {
   const trimmed = (text ?? "").trim();
@@ -583,156 +454,35 @@ function parseJsonField(text, fieldName) {
   }
 }
 
-async function submitProvider() {
-  providerModal.errors = {};
-  const headersParsed = parseJsonField(providerModal.form.extra_headers_text, "自定义请求头");
-  const configParsed = parseJsonField(providerModal.form.extra_config_text, "扩展配置");
-  if (!headersParsed.ok) providerModal.errors.extra_headers = headersParsed.error;
-  if (!configParsed.ok) providerModal.errors.extra_config = configParsed.error;
-  if (Object.keys(providerModal.errors).length) return;
-
-  const payload = {
-    name: providerModal.form.name,
-    provider_type: providerModal.form.provider_type,
-    base_url: providerModal.form.base_url,
-    api_key: providerModal.form.api_key,
-    enabled: providerModal.form.enabled,
-    remark: providerModal.form.remark,
+function buildPayloadFromForm() {
+  modelModal.errors = {};
+  const headersParsed = parseJsonField(modelModal.form.extra_headers_text, "自定义请求头");
+  const paramsParsed = parseJsonField(modelModal.form.parameters_text, "推理参数");
+  const configParsed = parseJsonField(modelModal.form.extra_config_text, "扩展配置");
+  if (!headersParsed.ok) modelModal.errors.extra_headers = headersParsed.error;
+  if (!paramsParsed.ok) modelModal.errors.parameters = paramsParsed.error;
+  if (!configParsed.ok) modelModal.errors.extra_config = configParsed.error;
+  if (Object.keys(modelModal.errors).length) return null;
+  return {
+    name: modelModal.form.name,
+    model_name: modelModal.form.model_name,
+    base_url: modelModal.form.base_url,
+    api_key: modelModal.form.api_key,
+    provider_type: modelModal.form.provider_type,
+    model_type: modelModal.form.model_type,
+    enabled: modelModal.form.enabled,
+    is_default: modelModal.form.is_default,
+    request_path: modelModal.form.request_path,
+    remark: modelModal.form.remark,
     extra_headers: headersParsed.value,
+    parameters: paramsParsed.value,
     extra_config: configParsed.value,
   };
-
-  providerModal.saving = true;
-  try {
-    if (providerModal.id) {
-      await ProvidersApi.update(providerModal.id, payload);
-      pushToast("success", `提供商「${payload.name}」已更新`);
-    } else {
-      await ProvidersApi.create(payload);
-      pushToast("success", `提供商「${payload.name}」已创建`);
-    }
-    providerModal.open = false;
-    await refreshAll();
-  } catch (err) {
-    pushToast("error", err.message || "保存失败");
-  } finally {
-    providerModal.saving = false;
-  }
-}
-
-async function testProviderModal() {
-  providerModal.errors = {};
-  const headersParsed = parseJsonField(providerModal.form.extra_headers_text, "自定义请求头");
-  const configParsed = parseJsonField(providerModal.form.extra_config_text, "扩展配置");
-  if (!headersParsed.ok) providerModal.errors.extra_headers = headersParsed.error;
-  if (!configParsed.ok) providerModal.errors.extra_config = configParsed.error;
-  if (Object.keys(providerModal.errors).length) return;
-
-  const payload = {
-    name: providerModal.form.name || "preview",
-    provider_type: providerModal.form.provider_type,
-    base_url: providerModal.form.base_url,
-    api_key: providerModal.form.api_key,
-    enabled: providerModal.form.enabled,
-    remark: providerModal.form.remark,
-    extra_headers: headersParsed.value,
-    extra_config: configParsed.value,
-  };
-  try {
-    const result = await ProvidersApi.testPayload(payload);
-    providerModal.testResult = result;
-    pushToast(
-      result.ok ? "success" : "error",
-      `${result.message}（${result.elapsed_ms} ms）`,
-    );
-  } catch (err) {
-    pushToast("error", err.message || "测试失败");
-  }
-}
-
-async function testProvider(p) {
-  try {
-    const result = await ProvidersApi.test(p.id);
-    pushToast(
-      result.ok ? "success" : "error",
-      `${p.name}：${result.message}（${result.elapsed_ms} ms）`,
-    );
-  } catch (err) {
-    pushToast("error", `${p.name} 测试失败：${err.message}`);
-  }
-}
-
-async function confirmDeleteProvider(p) {
-  if (!confirm(`确认删除提供商「${p.name}」？该操作会同时删除其下所有模型。`)) return;
-  try {
-    await ProvidersApi.remove(p.id);
-    pushToast("success", `已删除「${p.name}」`);
-    if (selectedProviderId.value === p.id) selectedProviderId.value = null;
-    await refreshAll();
-  } catch (err) {
-    pushToast("error", err.message || "删除失败");
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Model actions
-// ---------------------------------------------------------------------------
-function selectProvider(id) {
-  selectedProviderId.value = selectedProviderId.value === id ? null : id;
-  // Filter the model list to the selected provider (without affecting server state).
-  modelFilter.value = "";
-  // The list filter currently only supports type filtering; adding provider filter:
-  // we keep behaviour simple and just highlight selection. Users can scroll.
-}
-
-function openCreateModel() {
-  modelModal.id = null;
-  modelModal.form = blankModelForm(selectedProviderId.value ?? providers.value[0]?.id ?? null);
-  modelModal.errors = {};
-  modelModal.open = true;
-}
-function openEditModel(m) {
-  modelModal.id = m.id;
-  modelModal.form = {
-    provider_id: m.provider_id,
-    name: m.name,
-    model_type: m.model_type,
-    model_name: m.model_name,
-    request_path: m.request_path || "",
-    enabled: m.enabled,
-    is_default: m.is_default,
-    remark: m.remark || "",
-    parameters_text: safeJsonString(m.parameters),
-  };
-  modelModal.errors = {};
-  modelModal.open = true;
-}
-function closeModelModal() {
-  modelModal.open = false;
 }
 
 async function submitModel() {
-  modelModal.errors = {};
-  const paramsParsed = parseJsonField(modelModal.form.parameters_text, "参数");
-  if (!paramsParsed.ok) {
-    modelModal.errors.parameters = paramsParsed.error;
-    return;
-  }
-  const payload = {
-    provider_id: modelModal.form.provider_id,
-    name: modelModal.form.name,
-    model_type: modelModal.form.model_type,
-    model_name: modelModal.form.model_name,
-    request_path: modelModal.form.request_path,
-    enabled: modelModal.form.enabled,
-    is_default: modelModal.form.is_default,
-    remark: modelModal.form.remark,
-    parameters: paramsParsed.value,
-  };
-  if (!payload.provider_id) {
-    pushToast("error", "请先选择一个提供商");
-    return;
-  }
+  const payload = buildPayloadFromForm();
+  if (!payload) return;
   modelModal.saving = true;
   try {
     if (modelModal.id) {
@@ -751,12 +501,28 @@ async function submitModel() {
   }
 }
 
-async function testModel(m) {
+async function testModelModal() {
+  const payload = buildPayloadFromForm();
+  if (!payload) return;
+  const preview = { ...payload, name: payload.name || "preview" };
   try {
-    const result = await ModelsApi.test(m.id);
+    const result = await ModelsApi.test(preview);
+    modelModal.testResult = result;
     pushToast(
       result.ok ? "success" : "error",
-      `${m.name}：${result.message}（${result.elapsed_ms} ms）`,
+      `${result.message}（${result.elapsed_ms} ms）`
+    );
+  } catch (err) {
+    pushToast("error", err.message || "测试失败");
+  }
+}
+
+async function testModel(m) {
+  try {
+    const result = await ModelsApi.test({ model_id: m.id });
+    pushToast(
+      result.ok ? "success" : "error",
+      `${m.name}：${result.message}（${result.elapsed_ms} ms）`
     );
   } catch (err) {
     pushToast("error", `${m.name} 测试失败：${err.message}`);
@@ -784,17 +550,216 @@ async function confirmDeleteModel(m) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 function safeJsonString(value) {
   if (!value || typeof value !== "object") return "{}";
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return "{}";
-  }
+  try { return JSON.stringify(value, null, 2); } catch { return "{}"; }
 }
 
 onMounted(refreshAll);
 </script>
+
+<style scoped>
+.card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.card__head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.card__head p {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.card__actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+.filter-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 0 14px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+.filter-row label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.filter-row select {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  outline: none;
+}
+.filter-row select:focus { border-color: var(--accent); }
+.checkbox { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.checkbox input { accent-color: var(--accent); }
+
+.empty {
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.model-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.model-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.model-table th,
+.model-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.model-table tbody tr:last-child td { border-bottom: none; }
+.model-table th {
+  color: var(--muted);
+  font-weight: 500;
+  background: var(--bg-soft);
+  position: sticky;
+  top: 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.model-table tbody tr:hover td { background: var(--bg-soft); }
+.model-table .actions-col { text-align: right; white-space: nowrap; }
+.model-table .actions-col .btn { margin-left: 4px; }
+.model-name strong { display: block; font-size: 14px; color: var(--text); }
+.model-name .muted { font-size: 11.5px; margin-top: 2px; max-width: 220px; }
+
+.type-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.type-pill[data-type="openai"] { background: rgba(16, 163, 127, 0.14); color: #34d399; border-color: rgba(16, 163, 127, 0.4); }
+.type-pill[data-type="anthropic"] { background: rgba(204, 121, 90, 0.14); color: #f4a07a; border-color: rgba(204, 121, 90, 0.4); }
+.type-pill[data-type="custom_http"] { background: rgba(91, 140, 255, 0.14); color: #5b8cff; border-color: rgba(91, 140, 255, 0.4); }
+.type-pill[data-type="llm"] { background: var(--accent-soft); color: var(--accent-fg); border-color: var(--accent-soft-2); }
+.type-pill[data-type="image"] { background: rgba(168, 85, 247, 0.14); color: #c084fc; border-color: rgba(168, 85, 247, 0.4); }
+.type-pill[data-type="video"] { background: rgba(244, 63, 94, 0.14); color: #f87171; border-color: rgba(244, 63, 94, 0.4); }
+.type-pill[data-type="audio"] { background: rgba(34, 197, 94, 0.14); color: #4ade80; border-color: rgba(34, 197, 94, 0.4); }
+
+.status-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.status-pill[data-state="on"] { background: var(--ok-soft); color: var(--ok); border-color: rgba(16, 185, 129, 0.4); }
+.status-pill[data-state="off"] { background: var(--bg-soft); color: var(--muted); }
+
+.switch { position: relative; display: inline-block; width: 32px; height: 18px; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch__track {
+  position: absolute; inset: 0;
+  background: var(--border-strong);
+  border-radius: 999px;
+  cursor: pointer; transition: background 0.15s;
+}
+.switch__track::before {
+  content: ""; position: absolute;
+  left: 2px; top: 2px;
+  width: 14px; height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.switch input:checked + .switch__track { background: var(--accent); }
+.switch input:checked + .switch__track::before { transform: translateX(14px); }
+
+.modal__form { padding: 16px 20px 20px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+.field input, .field select, .field textarea {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  outline: none;
+  font-family: inherit;
+}
+.field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.field textarea { min-height: 60px; resize: vertical; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12.5px; }
+.field small { font-size: 11.5px; }
+.field--wide { grid-column: 1 / -1; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+.api-key-row { display: flex; gap: 6px; align-items: stretch; }
+.api-key-row input { flex: 1; }
+
+.modal__actions { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.modal__actions .grow { flex: 1; }
+
+.test-result {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(91, 140, 255, 0.08);
+  border: 1px solid rgba(91, 140, 255, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+.test-result[data-ok="false"] {
+  background: rgba(244, 63, 94, 0.1);
+  border-color: rgba(244, 63, 94, 0.35);
+}
+.test-result p { margin: 0; }
+
+.toast-stack {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 200;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+.toast[data-kind="success"] { border-color: rgba(16, 185, 129, 0.4); }
+.toast[data-kind="error"] { border-color: rgba(244, 63, 94, 0.4); color: var(--err); }
+.toast strong { display: block; font-size: 11px; }
+.toast-enter-active, .toast-leave-active { transition: opacity 0.2s, transform 0.2s; }
+.toast-enter-from, .toast-leave-to { opacity: 0; transform: translateY(-6px); }
+</style>
