@@ -107,7 +107,7 @@
 
 <script setup>
 import { nextTick, onMounted, ref, watch } from "vue";
-import { ModelsApi, callApi } from "../api/client.js";
+import { ChatApi, ModelsApi } from "../api/client.js";
 
 const props = defineProps({
   activeNode: { type: Object, default: () => ({}) },
@@ -189,29 +189,27 @@ async function callLLM(userText) {
   busy.value = true;
   pendingText.value = "正在分析上下文…";
   const started = performance.now();
+  // 准备 messages：把整段对话历史 + 当前 system 上下文拼好送给 LLM
+  const context = describeContext();
+  const systemPrompt = `你是 Vela——xnovel 的 AI 创作助手。当前工作上下文：${context}。\n回答简短直接，使用中文。`;
+  const llmMessages = [
+    { role: "system", content: systemPrompt },
+    ...messages.value.map((m) => ({ role: m.role, content: m.content })),
+  ];
   try {
-    // 简化为直接命中 /skills/run 之前挂的 skill 之一（这里为占位：实际可让 Vela 调用一个 ad-hoc LLM 端点）
-    // 复用 LLM 客户端：我们暂时调用模型连通性 / 模拟回答；真正集成可改为新建一个 ad-hoc chat 端点。
-    // 这里把用户消息 + 系统上下文（左侧选中节点）拼好后通过 /skills/run 的 "ad_hoc_chat" 伪 skill 发送。
-    // 为避免引入新后端 endpoint，改为：直接用 chat_completion 类似的占位实现
-    // 走 fetch 调出一个新接口（这里复用现有：POST /skills/run 的 ad_hoc skill）
-    const payload = {
-      skill_id: "ad_hoc_chat",
-      novel_ids: [],
-      inputs: { user_message: userText, context: describeContext() },
+    const res = await ChatApi.completions({
+      messages: llmMessages,
       model_id: selectedModelId.value,
-    };
-    const res = await callApi(`/skills/run`, {
-      method: "POST",
-      body: payload,
+      temperature: 0.7,
+      max_tokens: 1024,
     });
-    const text = res.data?.output || "(空响应)";
-    const elapsed = Math.round(performance.now() - started);
+    const text = res?.content || "(空响应)";
+    const elapsed = res?.elapsed_ms ?? Math.round(performance.now() - started);
     messages.value.push({ role: "assistant", content: text, elapsed });
   } catch (e) {
     messages.value.push({
       role: "assistant",
-      content: `调用失败：${e.message}\n（如果尚未配置 ad_hoc_chat skill，可改用「使用模块」中的具体 Skill。）`,
+      content: `调用失败：${e.message}\n（请先在「小说配置」中配置可用的 LLM。）`,
     });
   } finally {
     busy.value = false;

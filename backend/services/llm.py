@@ -315,4 +315,55 @@ __all__: Iterable[str] = (
     "chat_completion",
     "chat_completion_json",
     "resolve_model",
+    "async_chat_completion",
+    "async_chat_completion_json",
 )
+
+
+# ---------------------------------------------------------------------------
+# 异步入口：把阻塞的 urllib 调用丢到线程池，避免阻塞事件循环
+# ---------------------------------------------------------------------------
+async def async_chat_completion(
+    messages: list[dict[str, str]],
+    *,
+    model_id: int | None = None,
+    temperature: float = 0.4,
+    max_tokens: int = 4096,
+    json_mode: bool = False,
+    extra: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> str:
+    """``chat_completion`` 的 asyncio 包装。"""
+    import asyncio
+
+    return await asyncio.to_thread(
+        chat_completion,
+        messages,
+        model_id=model_id,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+        extra=extra,
+        timeout=timeout,
+    )
+
+
+async def async_chat_completion_json(
+    messages: list[dict[str, str]],
+    *,
+    model_id: int | None = None,
+    temperature: float = 0.3,
+    max_tokens: int = 4096,
+    max_repair: int = 1,
+) -> Any:
+    """``chat_completion_json`` 的 asyncio 包装。"""
+    import asyncio
+
+    return await asyncio.to_thread(
+        chat_completion_json,
+        messages,
+        model_id=model_id,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        max_repair=max_repair,
+    )

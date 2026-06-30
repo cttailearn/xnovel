@@ -75,6 +75,7 @@ const openMap = reactive({
   world: false,
   plot: false,
   chapters: true,
+  generation: true,
   extraction: true,
   skills: false,
 });
@@ -133,6 +134,16 @@ const nodes = computed(() => {
       icon: "❒",
       count: `${props.chapterCount || 0}`,
       children: [],
+    },
+    {
+      id: "generation",
+      label: "AI 创作",
+      icon: "✦",
+      count: "",
+      children: [
+        { id: "gen-new", label: "章节生成" },
+        { id: "gen-history", label: "创作历史" },
+      ],
     },
     {
       id: "extraction",

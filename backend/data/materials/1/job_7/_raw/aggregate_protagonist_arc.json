@@ -1,4 +1,0 @@
-{
-  "error": "missing_input",
-  "message": "请提供《title》的分块摘要（per_block_summaries）和主角档案（protagonist_profile），当前输入为空。"
-}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
+from core.id_types import RunIdPath, parse_run
 from schemas import (
     SkillDefinition,
     SkillRunOut,
@@ -79,9 +80,9 @@ def list_runs_route(
     response_model=SkillRunOut,
     summary="查看 Skill 调用详情",
 )
-def get_run_route(run_id: int) -> SkillRunOut:
+def get_run_route(run_id: RunIdPath) -> SkillRunOut:
     try:
-        return skills.get_run(run_id)
+        return skills.get_run(parse_run(run_id))
     except SkillNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

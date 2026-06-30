@@ -183,7 +183,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ModelsApi, NovelsApi, SkillsApi } from "../api/client.js";
 
 const STATUS_LABEL = {

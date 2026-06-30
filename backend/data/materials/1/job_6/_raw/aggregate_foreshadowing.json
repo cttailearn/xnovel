@@ -1,3 +1,0 @@
-{
-  "_error": "触发限流 HTTP 429: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)\"},\"request_id\":\"06898900734eb10bedb0976d664e1f07\"}"
-}

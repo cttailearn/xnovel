@@ -281,21 +281,42 @@ def _join_blocks(blocks: list[dict[str, Any]], keys: tuple[str, ...]) -> str:
 
 
 def _safe_format(template: str, **kwargs: Any) -> str:
-    """``str.format`` 的安全包装：先转义模板中残留的 ``{`` / ``}``，再做替换。"""
-    # 把模板里所有孤立的 { } 转义为 {{ }}，但保留我们已知的命名占位符
+    """``str.format`` 的安全包装。
+
+    模板里既有形如 ``{placeholder}`` 的真实占位符，也有 ``{{ ... }}`` 这类
+    需要被保留为字面 ``{ }`` 的转义（用于嵌入 JSON schema 等）。
+
+    算法：
+    1. 把用户传入的值里所有 ``{`` / ``}`` 暂存为唯一标记。
+    2. 把命名占位符替换为对应的实际值（此时用户值里的 ``{`` ``}`` 已是标记）。
+    3. 将模板中剩余的 ``{{`` 还原为 ``{``、``}}`` 还原为 ``}``。
+    4. 把步骤 1 的标记还原为字面 ``{`` / ``}``。
+    """
+    SENT_OPEN = "\x00__OBR__\x00"
+    SENT_CLOSE = "\x00__CBR__\x00"
     safe = template
-    for key in kwargs:
-        safe = safe.replace("{" + key + "}", "\x00" + key + "\x01")
-    safe = safe.replace("{", "{{").replace("}", "}}")
     for key, value in kwargs.items():
-        token = "{{" + "\x00" + key + "\x01" + "}}"
-        safe = safe.replace(token, "{" + key + "}")
-    safe = safe.replace("\x00", "").replace("\x01", "")
-    return safe.format(**kwargs)
+        # 1. 把 value 里的 { } 暂存为标记，避免后面被识别为模板占位符
+        v = str(value).replace("{", SENT_OPEN).replace("}", SENT_CLOSE)
+        # 2. 替换命名占位符
+        safe = safe.replace("{" + key + "}", v)
+    # 3. 模板里残留的 {{ 还原为 {，}} 还原为 }
+    safe = safe.replace("{{", "{").replace("}}", "}")
+    # 4. 还原用户值里的 { }
+    safe = safe.replace(SENT_OPEN, "{").replace(SENT_CLOSE, "}")
+    return safe
 
 
-def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
-    """一次性生成所有聚合阶段所需的 messages 字典。"""
+def render_aggregate_prompts(
+    per_block_results: list[dict[str, Any]],
+    *,
+    novel_title: str | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    """一次性生成所有聚合阶段所需的 messages 字典。
+
+    ``novel_title`` 为真实书名（推荐传入）。如果未传入或为空，则退回到
+    从分块结果中推断的「主角名」作为弱占位（保留向后兼容）。
+    """
     summaries = _join_blocks(per_block_results, ("summary",))
     characters = _join_blocks(per_block_results, ("new_characters",))
     world = _join_blocks(per_block_results, ("world_building",))
@@ -326,6 +347,8 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
     protagonist_name = (
         protagonist_seed.get("name", "未命名") if protagonist_seed else "未命名"
     )
+    # 用真实书名作为 prompt 里的 {title}；没有时退回到主角名
+    title = (novel_title or "").strip() or protagonist_name
     protagonist_profile = json.dumps(
         protagonist_seed or {}, ensure_ascii=False, indent=2
     )
@@ -337,7 +360,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_OVERVIEW_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     per_block_summaries=summaries,
                 ),
             },
@@ -348,7 +371,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_BEAT_SHEET_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     per_block_summaries=summaries,
                     protagonist_arc="（由聚合阶段同步生成）",
                 ),
@@ -360,7 +383,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_PROTAGONIST_ARC_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     per_block_summaries=summaries,
                     protagonist_profile=protagonist_profile or "{}",
                 ),
@@ -372,7 +395,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_RELATIONS_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     characters=characters or "（无）",
                     per_block_summaries=summaries,
                 ),
@@ -384,7 +407,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_WORLDBUILDING_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     world_building=world or "（无）",
                 ),
             },
@@ -395,7 +418,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_FOREShadow_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     foreshadowing=foreshadowing or "[]",
                 ),
             },
@@ -406,7 +429,7 @@ def render_aggregate_prompts(per_block_results: list[dict[str, Any]]) -> dict[st
                 "role": "user",
                 "content": _safe_format(
                     AGG_TECHNIQUE_PROMPT,
-                    title=protagonist_name,
+                    title=title,
                     highlight_scenes=highlights or "（无）",
                     language_samples=samples or "（无）",
                 ),

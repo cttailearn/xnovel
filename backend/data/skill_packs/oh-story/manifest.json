@@ -1,0 +1,35 @@
+{
+  "id": "oh-story",
+  "name": "oh-story internal pack",
+  "version": "1.0.0-xnovel.1",
+  "source": "https://github.com/worldwonderer/oh-story-claudecode",
+  "license": "MIT",
+  "description": "网文工程化写作 Prompt Pack / Workflow Pack：长篇写作、导入拆文、去 AI 味、项目文件体系。",
+  "skills": [
+    {
+      "id": "story-long-write",
+      "name": "长篇网文写作",
+      "entry": "skills/story-long-write/SKILL.md",
+      "references": [
+        "skills/story-long-write/references/artifact-protocols.md",
+        "skills/story-long-write/references/opening-design.md",
+        "skills/story-long-write/references/hook-techniques.md"
+      ]
+    },
+    {
+      "id": "story-deslop",
+      "name": "网文去 AI 味",
+      "entry": "skills/story-deslop/SKILL.md",
+      "references": [
+        "skills/story-deslop/references/banned-words.md",
+        "skills/story-deslop/references/anti-ai-writing.md"
+      ]
+    },
+    {
+      "id": "story-import",
+      "name": "逆向导入已有小说",
+      "entry": "skills/story-import/SKILL.md",
+      "references": []
+    }
+  ]
+}

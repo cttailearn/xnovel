@@ -139,7 +139,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         phase TEXT NOT NULL DEFAULT 'per_block'
             CHECK(phase IN ('per_block','aggregate','final')),
         char_count INTEGER NOT NULL DEFAULT 0,
-        front_matter TEXT NOT NULL DEFAULT '',
+        -- YAML/JSON 字符串：包含 category / key / 任何元数据键值对。
+        -- 新数据统一使用 JSON（services.extraction 写入）；老数据可能是
+        -- "category=xxx;key=yyy" 形式，读取时在 MaterialFileOut 端做兼容。
+        front_matter TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(job_id, rel_path),
@@ -172,6 +175,85 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_skill_runs_skill ON skill_runs(skill_id)",
     "CREATE INDEX IF NOT EXISTS idx_skill_runs_status ON skill_runs(status)",
+    # -------------------------------------------------------------------------
+    # 创作模块：章节生成记录
+    #
+    # 每条记录对应「生成 N 章」的一次完整执行（含 outline + 多章正文 +
+    # 增量素材更新）。status 推进：pending → outlining → writing →
+    # extracting → done，任意阶段可 → failed / cancelled。
+    # -------------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS chapter_generations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        novel_id INTEGER NOT NULL,
+        model_id INTEGER,
+        title TEXT NOT NULL DEFAULT '',
+        total_chapters INTEGER NOT NULL DEFAULT 0,
+        target_word_count INTEGER NOT NULL DEFAULT 2000,
+        style_hint TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending','outlining','writing','extracting','done','failed','cancelled')),
+        current_chapter INTEGER NOT NULL DEFAULT 0,
+        progress REAL NOT NULL DEFAULT 0,
+        stage_label TEXT NOT NULL DEFAULT '',
+        outline_json TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(novel_id) REFERENCES novels(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chapter_generations_novel ON chapter_generations(novel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chapter_generations_status ON chapter_generations(status)",
+    """
+    CREATE TABLE IF NOT EXISTS chapter_generation_chapters (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        generation_id INTEGER NOT NULL,
+        novel_id INTEGER NOT NULL,
+        chapter_id INTEGER,
+        order_index INTEGER NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        target_word_count INTEGER NOT NULL DEFAULT 2000,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending','writing','extracting','done','failed','skipped')),
+        content TEXT NOT NULL DEFAULT '',
+        structured_json TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL DEFAULT '',
+        finished_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(generation_id) REFERENCES chapter_generations(id) ON DELETE CASCADE,
+        FOREIGN KEY(novel_id) REFERENCES novels(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_cgc_generation ON chapter_generation_chapters(generation_id, order_index)",
+    # -------------------------------------------------------------------------
+    # Story Prompt Pack / Workflow Pack：项目长期 artifacts
+    # -------------------------------------------------------------------------
+    """
+    CREATE TABLE IF NOT EXISTS project_artifacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        novel_id INTEGER NOT NULL,
+        rel_path TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'note'
+            CHECK(kind IN ('setting','outline','chapter','tracking','note','analysis','revision','asset')),
+        title TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'manual'
+            CHECK(source IN ('manual','ai_generated','imported','extracted','revision')),
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(novel_id, rel_path),
+        FOREIGN KEY(novel_id) REFERENCES novels(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_project_artifacts_novel ON project_artifacts(novel_id, kind)",
 )
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from core.db import db_session, get_connection
+from core.id_types import make_model, make_novel, make_run, parse_model, parse_novel
 from schemas import (
     SkillDefinition,
     SkillRunOut,
@@ -103,8 +104,8 @@ SKILL_CONTINUE = SkillSpec(
     optional_files=("5_分卷内容/分卷摘要与功能.md",),
     inputs=(
         _input("start_point", "续写起点（如：第 3 卷之后 / 第 100 章）", "text", required=True),
-        _input("chapter_count", "计划生成章节数", "number", default="1"),
-        _input("target_chapter_word_count", "单章目标字数", "number", default="2000"),
+        _input("chapter_count", "计划生成章节数", "number", default="1", min=1, max=200),
+        _input("target_chapter_word_count", "单章目标字数", "number", default="2000", min=200, max=20000),
         _input("focus_foreshadowing", "本次重点回收的伏笔 ID（逗号分隔）", "text", default=""),
         _input("user_direction", "额外创作方向/限制", "textarea", default=""),
     ),
@@ -291,7 +292,7 @@ SKILL_TECHNIQUE = SkillSpec(
         _input("focus_area", "想学习的技法维度（节奏/对话/心理/动作/氛围）", "text", required=True),
         _input("reference_quote", "想参考的原作片段（粘贴进来）", "textarea", default=""),
         _input("user_draft", "你自己的初稿", "textarea", required=True),
-        _input("target_word_count", "改写后目标字数", "number", default="800"),
+        _input("target_word_count", "改写后目标字数", "number", default="800", min=100, max=20000),
     ),
     prompt_template="""你是一位写作教练。用户希望学习参考作品的技法并改进自己的初稿。
 
@@ -339,7 +340,7 @@ SKILL_ENRICH = SkillSpec(
         _input("enrich_type", "加料类型（心理/战斗/日常/感情/对话）", "text", required=True),
         _input("extra_constraint", "风格 / 人设 / 时代限制", "textarea", default=""),
         _input("insert_position", "插入位置（开头/中段/末尾）", "text", default="中段"),
-        _input("target_word_count", "目标字数", "number", default="1000"),
+        _input("target_word_count", "目标字数", "number", default="1000", min=100, max=20000),
     ),
     prompt_template="""你将在不破坏原著情节的前提下，为指定章节添加新内容。
 
@@ -428,6 +429,154 @@ SKILL_REGISTRY: dict[str, SkillSpec] = {
 
 
 # ---------------------------------------------------------------------------
+# 创作模块专用 Skill：story_outline / chapter_writer
+#
+# 这两个 Skill 供 services.generation 内部调用（不走 API 路由），不注册到
+# SKILL_REGISTRY 也不暴露给前端。设计目标：
+#
+# - story_outline：输入题材/梗概/主角/世界观，输出全书章节梗概（JSON 数组）。
+# - chapter_writer：输入大纲当前节拍 + 上一章末段 + 素材片段，输出该章正文
+#   与结构化 JSON（角色/伏笔/情节点）。
+# ---------------------------------------------------------------------------
+def _input2(key, label, kind="text", **kw):
+    return _input(key, label, kind, **kw)
+
+
+SKILL_STORY_OUTLINE = SkillSpec(
+    id="story_outline",
+    name="生成全书大纲",
+    description="内部 Skill：根据题材/主角/世界观生成章节级三幕节拍大纲（JSON）。",
+    triggers=(),
+    inputs=(
+        _input2("title", "书名", "text", required=True),
+        _input2("genre", "题材", "text", default=""),
+        _input2("logline", "一句话梗概", "textarea", required=True),
+        _input2("worldview", "世界观设定", "textarea", default=""),
+        _input2("protagonist", "主角简介", "textarea", default=""),
+        _input2("total_chapters", "总章节数", "number", default="10", min=1, max=200),
+        _input2("style_hint", "风格提示", "text", default=""),
+    ),
+    prompt_template="""你是一名长篇小说策划编辑。请基于以下信息，为一本新书规划一份**章节级三幕大纲**。
+
+## 书名
+{title}
+
+## 题材
+{genre}
+
+## 一句话梗概
+{logline}
+
+## 世界观
+{worldview}
+
+## 主角
+{protagonist}
+
+## 风格
+{style_hint}
+
+【总章节数】{total_chapters}
+
+## 输出要求（严格 JSON 格式）
+
+只输出 **一个合法 JSON 数组**，不要任何额外说明、Markdown 围栏或注释。
+每个元素形如：
+
+{{
+  "order_index": 0,                    // 从 0 开始
+  "title": "第 1 章 章节标题",        // 含「第 N 章」前缀
+  "beat": "节拍功能，如：起、触发事件、首次挫败、转折点、中点、危机、高潮、收束", 
+  "synopsis": "200-400 字本章梗概，包含冲突/转折/结尾钩子",
+  "key_events": ["事件 1", "事件 2"],  // 至少 1 项
+  "foreshadowing": ["本章埋设的伏笔 ID 或描述"]   // 可空数组
+}}
+
+要点：
+- 严格三幕结构：起（~25%）→承转（~50%）→合（~25%）。
+- 主角弧光在高潮章完成关键转变。
+- 最后 1-2 章给出收束 + 钩子（便于续写）。
+- 总章节数 = {total_chapters}。""",
+)
+
+
+SKILL_CHAPTER_WRITER = SkillSpec(
+    id="chapter_writer",
+    name="生成单章正文",
+    description="内部 Skill：根据当前节拍 + 上下文生成单章正文与结构化摘要。",
+    triggers=(),
+    required_files=(),  # 由调用方动态注入
+    inputs=(
+        _input2("title", "书名", "text", required=True),
+        _input2("chapter_index", "章序号（从 1 开始）", "number", required=True, min=1, max=200),
+        _input2("chapter_title", "本章标题", "text", required=True),
+        _input2("beat", "节拍功能", "text", required=True),
+        _input2("synopsis", "本章梗概", "textarea", required=True),
+        _input2("previous_chapter_tail", "上一章末段（≤1500 字）", "textarea", default=""),
+        _input2("running_state", "当前主角/世界状态摘要", "textarea", default=""),
+        _input2("foreshadowing_to_pay", "本章应回收的伏笔", "textarea", default=""),
+        _input2("foreshadowing_to_plant", "本章应埋设的伏笔", "textarea", default=""),
+        _input2("style_hint", "风格提示", "text", default=""),
+        _input2("target_word_count", "目标字数", "number", default="2000", min=200, max=20000),
+    ),
+    prompt_template="""你是一位长篇小说作家，正在为《{title}》撰写第 {chapter_index} 章。
+
+## 本章节拍
+{beat}
+
+## 本章梗概（200-400 字）
+{synopsis}
+
+## 上一章末尾（用于衔接，约 1500 字内）
+{previous_chapter_tail}
+
+## 当前主角/世界状态
+{running_state}
+
+## 本章应回收的伏笔
+{foreshadowing_to_pay}
+
+## 本章应埋设的新伏笔
+{foreshadowing_to_plant}
+
+## 风格
+{style_hint}
+
+【目标字数】{target_word_count}
+
+## 输出要求
+
+只输出**严格 JSON**，包含两个字段：
+
+{{
+  "title": "{chapter_title}",
+  "content": "本章正文…（目标 {target_word_count} 字左右）",
+  "structured": {{
+    "summary": "本章 80-150 字内容摘要",
+    "key_events": ["事件 1", "事件 2"],
+    "characters_involved": ["人物 1", "人物 2"],
+    "foreshadowing_planted": ["本章新埋的伏笔"],
+    "foreshadowing_paid":   ["本章回收的伏笔"],
+    "character_state_delta": "主角/关键配角的状态变化（80 字内）"
+  }}
+}}
+
+写作约束：
+- 章首第一行必须是「{chapter_title}」，与 {chapter_index} 匹配。
+- 直接写正文，不要「好的/以下是」之类客套。
+- 时态/视角/语调与上一章保持一致。
+- 不要为了凑字数空话注水。""",
+)
+
+
+# 内部 Skill 集合（不通过 /skills 路由暴露）
+INTERNAL_SKILLS: dict[str, SkillSpec] = {
+    SKILL_STORY_OUTLINE.id: SKILL_STORY_OUTLINE,
+    SKILL_CHAPTER_WRITER.id: SKILL_CHAPTER_WRITER,
+}
+
+
+# ---------------------------------------------------------------------------
 # Skill 元数据
 # ---------------------------------------------------------------------------
 def list_skills() -> list[SkillDefinition]:
@@ -445,7 +594,21 @@ def get_skill(skill_id: str) -> SkillSpec:
 # 素材解析
 # ---------------------------------------------------------------------------
 def _coerce_novel_ids(payload: SkillRunRequest) -> list[int]:
-    return [int(n) for n in payload.novel_ids if int(n) > 0]
+    """把 payload 中的公共 ID 列表转换为内部 int 列表。
+
+    - 接受 ``SkillRunRequest.novel_ids``（list[str]），逐个校验 + 解析；
+    - 跳过空串与非法格式（Pydantic 字段级 ``pattern`` 已保证格式）。
+    """
+    out: list[int] = []
+    for n in payload.novel_ids or []:
+        if not n:
+            continue
+        try:
+            out.append(parse_novel(n))
+        except Exception:
+            # 非法格式：忽略（不应到达这里，schema 已校验）
+            continue
+    return out
 
 
 def _resolve_materials(
@@ -562,6 +725,14 @@ def run_skill(payload: SkillRunRequest) -> SkillRunOut:
     spec = get_skill(payload.skill_id)
     novel_id = _coerce_novel_ids(payload)
     primary_novel_id = novel_id[0] if novel_id else None
+    model_internal_id = parse_model(payload.model_id) if payload.model_id else None
+
+    # 0) 前置校验：必填项 / 必填素材库应当立刻抛 SkillInvalidInput，
+    #    这样 API 层会返回 400 而不是把错误吞到 skill_runs.error_message。
+    #    这些校验失败不会污染历史记录。
+    _validate_required_inputs(spec, payload.inputs or {})
+    if not primary_novel_id:
+        raise SkillInvalidInput("请至少提供一份素材库 novel_id")
 
     # 1) 先入库 pending
     now = utcnow_iso()
@@ -575,17 +746,69 @@ def run_skill(payload: SkillRunRequest) -> SkillRunOut:
                 elapsed_ms, error_message, created_at, updated_at
             ) VALUES (?, ?, ?, ?, '[]', '', '', 'pending', 0, '', ?, ?)
             """,
-            (spec.id, spec.name, payload.model_id, inputs_json, now, now),
+            (spec.id, spec.name, model_internal_id, inputs_json, now, now),
         )
         run_id = cursor.lastrowid
 
     return _execute_run(run_id, spec, payload, primary_novel_id)
 
 
+def _validate_required_inputs(spec: SkillSpec, inputs: dict[str, str]) -> None:
+    """校验必填输入项 + 数字范围 + 正则。失败抛 SkillInvalidInput。
+
+    规则：
+    - ``required=True`` 时字段非空；
+    - ``kind=number`` 时：尝试把值解析为 float，按 ``min``/``max`` 截断校验；
+    - ``pattern``：用 ``re.fullmatch`` 校验字符串。
+    """
+    import re
+
+    for item in spec.inputs:
+        key = item.get("key")
+        if not key:
+            continue
+        label = item.get("label") or key
+        raw = (inputs.get(key) or "").strip()
+        if item.get("required") and not raw:
+            raise SkillInvalidInput(f"技能 {spec.id} 缺少必填项：{label}")
+        if not raw:
+            continue
+        if item.get("kind") == "number":
+            try:
+                num = float(raw)
+            except ValueError as exc:
+                raise SkillInvalidInput(
+                    f"技能 {spec.id} 字段 {label} 必须是数字：{raw!r}"
+                ) from exc
+            lo = item.get("min")
+            hi = item.get("max")
+            if lo is not None and num < float(lo):
+                raise SkillInvalidInput(
+                    f"技能 {spec.id} 字段 {label} 不能小于 {lo}"
+                )
+            if hi is not None and num > float(hi):
+                raise SkillInvalidInput(
+                    f"技能 {spec.id} 字段 {label} 不能大于 {hi}"
+                )
+        pattern = item.get("pattern")
+        if pattern:
+            try:
+                if not re.fullmatch(pattern, raw):
+                    raise SkillInvalidInput(
+                        f"技能 {spec.id} 字段 {label} 格式不正确"
+                    )
+            except re.error as exc:
+                # 配置错误不应阻塞用户——记录到错误消息里但放行
+                raise SkillInvalidInput(
+                    f"技能 {spec.id} 字段 {label} 校验规则非法: {exc}"
+                ) from exc
+
+
 def _execute_run(
     run_id: int, spec: SkillSpec, payload: SkillRunRequest, primary_novel_id: int | None
 ) -> SkillRunOut:
     started = time.perf_counter()
+    model_internal_id = parse_model(payload.model_id) if payload.model_id else None
     try:
         materials = _resolve_materials(spec, payload)
         prompt = _render_prompt(spec, payload, materials)
@@ -606,7 +829,7 @@ def _execute_run(
         try:
             output = chat_completion(
                 [{"role": "user", "content": prompt}],
-                model_id=payload.model_id,
+                model_id=model_internal_id,
                 temperature=0.7,
                 max_tokens=4096,
             )
@@ -637,6 +860,7 @@ def schedule_run(payload: SkillRunRequest) -> SkillRunOut:
     spec = get_skill(payload.skill_id)
     novel_id = _coerce_novel_ids(payload)
     primary_novel_id = novel_id[0] if novel_id else None
+    model_internal_id = parse_model(payload.model_id) if payload.model_id else None
     now = utcnow_iso()
     inputs_json = json.dumps(payload.inputs or {}, ensure_ascii=False)
     with db_session() as conn:
@@ -648,7 +872,7 @@ def schedule_run(payload: SkillRunRequest) -> SkillRunOut:
                 elapsed_ms, error_message, created_at, updated_at
             ) VALUES (?, ?, ?, ?, '[]', '', '', 'pending', 0, '', ?, ?)
             """,
-            (spec.id, spec.name, payload.model_id, inputs_json, now, now),
+            (spec.id, spec.name, model_internal_id, inputs_json, now, now),
         )
         run_id = cursor.lastrowid
 
@@ -693,10 +917,10 @@ def list_runs(skill_id: str | None = None, limit: int = 50) -> list[SkillRunSumm
 
 def _row_to_run(row: sqlite3.Row) -> SkillRunOut:
     return SkillRunOut(
-        id=row["id"],
+        id=make_run(row["id"]),
         skill_id=row["skill_id"],
         skill_name=row["skill_name"] or "",
-        model_id=row["model_id"],
+        model_id=make_model(row["model_id"]) if row["model_id"] else None,
         status=row["status"],
         elapsed_ms=row["elapsed_ms"] or 0,
         error_message=row["error_message"] or "",
@@ -710,10 +934,10 @@ def _row_to_run(row: sqlite3.Row) -> SkillRunOut:
 
 def _row_to_run_summary(row: sqlite3.Row) -> SkillRunSummary:
     return SkillRunSummary(
-        id=row["id"],
+        id=make_run(row["id"]),
         skill_id=row["skill_id"],
         skill_name=row["skill_name"] or "",
-        model_id=row["model_id"],
+        model_id=make_model(row["model_id"]) if row["model_id"] else None,
         status=row["status"],
         elapsed_ms=row["elapsed_ms"] or 0,
         created_at=row["created_at"] or "",

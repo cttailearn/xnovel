@@ -38,6 +38,9 @@ from api.model_configs import router as models_router  # noqa: E402
 from api.novels import router as novels_router  # noqa: E402
 from api.extraction import router as extraction_router  # noqa: E402
 from api.skills import router as skills_router  # noqa: E402
+from api.chat import router as chat_router  # noqa: E402
+from api.generation import router as generation_router  # noqa: E402
+from api.story import router as story_router  # noqa: E402
 
 
 @asynccontextmanager
@@ -69,6 +72,15 @@ app.include_router(extraction_router)
 
 # 使用模块（Skills 引擎：素材库 → 创作输出）
 app.include_router(skills_router)
+
+# Ad-hoc chat（供 AIPanel 直接调 LLM，不走 Skills 体系）
+app.include_router(chat_router)
+
+# 创作模块（AI 章节生成：outline + 多章正文 + 增量素材）
+app.include_router(generation_router)
+
+# Prompt Pack / Workflow Pack（oh-story 等外部技能 → 项目级资产）
+app.include_router(story_router)
 
 
 class HealthResponse(BaseModel):

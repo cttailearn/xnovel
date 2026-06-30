@@ -46,6 +46,21 @@
           <span>仅显示已启用</span>
         </label>
         <span class="muted" style="margin-left: auto;">共 {{ modelsArray.length }} 条</span>
+        <span
+          v-if="Object.keys(defaultCounts).length"
+          class="muted"
+          style="margin-left: 12px;"
+          :title="'每种模型类型当前默认模型数'"
+        >
+          默认：
+          <span
+            v-for="(c, t) in defaultCounts"
+            :key="t"
+            class="type-pill"
+            style="margin-left: 4px;"
+            :data-type="t"
+          >{{ t }} ×{{ c }}</span>
+        </span>
       </div>
 
       <div v-if="modelsArray.length === 0" class="empty">
@@ -322,6 +337,7 @@ function providerTypeLabel(t) { return PROVIDER_TYPES.find((x) => x.value === t)
 function modelTypeLabel(t) { return MODEL_TYPES.find((x) => x.value === t)?.label ?? t; }
 
 const models = ref({});
+const defaultCounts = ref({}); // { llm: 1, image: 0, ... } 由后端返回
 const loading = ref(false);
 const providerFilter = ref("");
 const modelFilter = ref("");
@@ -400,7 +416,17 @@ async function refreshAll() {
   loading.value = true;
   try {
     const data = await ModelsApi.list();
-    models.value = data || {};
+    // 新格式：{ items: [...], default_counts: {...} }；老格式：{ "<id>": ... }
+    if (Array.isArray(data?.items)) {
+      models.value = Object.fromEntries(data.items.map((m) => [String(m.id), m]));
+      defaultCounts.value = data.default_counts || {};
+    } else if (data && typeof data === "object") {
+      models.value = data;
+      defaultCounts.value = {};
+    } else {
+      models.value = {};
+      defaultCounts.value = {};
+    }
   } catch (err) {
     pushToast("error", err.message || "加载失败");
   } finally {

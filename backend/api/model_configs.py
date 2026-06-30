@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, status
 
+from core.id_types import ModelIdPath, parse_model
 from schemas import (
     MODEL_TYPES,
     PROVIDER_TYPES,
@@ -33,8 +34,10 @@ router = APIRouter(prefix="/models", tags=["models"])
 
 @router.get(
     "",
-    response_model=dict[str, ModelConfigOut],
-    summary="列出模型配置（按 model_id 索引的字典）",
+    # 纯数组形式（最 RESTful），前端直接遍历渲染；
+    # 加 ?as_dict=true 时退回 dict[str, ModelConfigOut]，便于老前端按 id 查表
+    response_model=None,
+    summary="列出模型配置（默认返回纯 JSON 数组；?as_dict=true 退回 dict 形式）",
 )
 def list_model_route(
     provider_type: str | None = Query(
@@ -46,7 +49,11 @@ def list_model_route(
         description="按模型类型过滤: llm / image / video / audio / embedding / multimodal",
     ),
     enabled_only: bool = Query(default=False),
-) -> dict[str, ModelConfigOut]:
+    as_dict: bool = Query(
+        default=False,
+        description="为 true 时按 public_id 索引返回 dict，便于老前端按 id 直接查表",
+    ),
+):
     if provider_type and provider_type not in PROVIDER_TYPES:
         raise HTTPException(
             status_code=400, detail=f"不支持的接口类型: {provider_type}"
@@ -55,11 +62,14 @@ def list_model_route(
         raise HTTPException(
             status_code=400, detail=f"不支持的模型类型: {model_type}"
         )
-    return list_models(
+    models = list_models(
         provider_type=provider_type,
         model_type=model_type,
         enabled_only=enabled_only,
     )
+    if as_dict:
+        return models
+    return list(models.values())
 
 
 @router.post(
@@ -80,9 +90,9 @@ def create_model_route(payload: ModelConfigCreate) -> ModelConfigOut:
     response_model=ModelConfigOut,
     summary="查看模型配置详情",
 )
-def get_model_route(model_id: int) -> ModelConfigOut:
+def get_model_route(model_id: ModelIdPath) -> ModelConfigOut:
     try:
-        return get_model(model_id)
+        return get_model(parse_model(model_id))
     except ModelNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -93,10 +103,10 @@ def get_model_route(model_id: int) -> ModelConfigOut:
     summary="更新模型配置",
 )
 def update_model_route(
-    model_id: int, payload: ModelConfigUpdate
+    model_id: ModelIdPath, payload: ModelConfigUpdate
 ) -> ModelConfigOut:
     try:
-        return update_model(model_id, payload)
+        return update_model(parse_model(model_id), payload)
     except ModelNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ModelConflict as exc:
@@ -109,9 +119,9 @@ def update_model_route(
     response_model=None,
     summary="删除模型配置",
 )
-def delete_model_route(model_id: int) -> None:
+def delete_model_route(model_id: ModelIdPath) -> None:
     try:
-        delete_model(model_id)
+        delete_model(parse_model(model_id))
     except ModelNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -119,16 +129,15 @@ def delete_model_route(model_id: int) -> None:
 @router.post(
     "/test",
     response_model=ModelConfigTestResult,
-    summary="测试模型连通性",
+    summary="测试已保存模型的连通性",
     description=(
-        "请求体携带 ``model_id`` 时使用数据库中已保存的模型配置；"
-        "省略 ``model_id`` 时按请求体字段测试候选配置（不保存）。"
+        "请求体只传 ``model_id``（公共 ID ``mdl_<int>``），后端从数据库加载"
+        "该模型的连接配置，发起一次轻量探测并返回 ``ok`` / ``status_code`` / "
+        "``elapsed_ms`` / ``message``。"
     ),
 )
 def test_model_route(payload: ModelConfigTestRequest) -> ModelConfigTestResult:
-    if payload.model_id is not None:
-        try:
-            return test_model(model_id=payload.model_id)
-        except ModelNotFound as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return test_model(payload=payload)
+    try:
+        return test_model(model_id=parse_model(payload.model_id))
+    except ModelNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

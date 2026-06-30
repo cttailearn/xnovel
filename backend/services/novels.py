@@ -9,6 +9,7 @@ from typing import Iterable
 
 from core.config import NOVEL_IMPORT_ENABLED, NOVEL_MAX_MB, NOVEL_STORAGE_DIR
 from core.db import db_session, get_connection
+from core.id_types import make_chapter, make_novel, parse_novel
 from schemas import (
     ChapterContent,
     ChapterOut,
@@ -88,7 +89,7 @@ class NovelTooLarge(ValueError):
 # ---------------------------------------------------------------------------
 def _row_to_novel(row: sqlite3.Row) -> NovelOut:
     return NovelOut(
-        id=row["id"],
+        id=make_novel(row["id"]),
         title=row["title"],
         author=row["author"] or "",
         source_filename=row["source_filename"] or "",
@@ -107,15 +108,23 @@ def _row_to_novel(row: sqlite3.Row) -> NovelOut:
 
 def _row_to_chapter(row: sqlite3.Row) -> ChapterOut:
     return ChapterOut(
-        id=row["id"],
-        novel_id=row["novel_id"],
+        id=make_chapter(row["id"]),
+        novel_id=make_novel(row["novel_id"]),
         order_index=row["order_index"],
         title=row["title"],
         char_count=row["char_count"] or 0,
     )
 
 
-def _storage_path(novel_id: int) -> Path:
+def _storage_path(novel_id) -> Path:
+    """按小说内部主键计算磁盘路径。
+
+    接受 ``int`` 或 ``str``（public_id 形如 ``"nov_5"``）两种入参——service 层
+    内部有时拿到的是 Out 对象的 ``id`` 字段（public_id 字符串），有时是直接
+    从 DB 读出的 int。统一在这里做转换。
+    """
+    if isinstance(novel_id, str):
+        novel_id = parse_novel(novel_id)
     return Path(NOVEL_STORAGE_DIR) / f"{novel_id}.txt"
 
 
@@ -147,6 +156,28 @@ def _ensure_size(num_bytes: int) -> None:
     limit = NOVEL_MAX_MB * 1024 * 1024
     if num_bytes > limit:
         raise NovelTooLarge(f"文件大小超过 {NOVEL_MAX_MB} MB 限制")
+
+
+def _read_with_size_cap(stream, *, chunk_size: int = 1024 * 1024) -> bytes:
+    """从可读的 stream 中边读边累加字节数，超出限制立刻抛 ``NovelTooLarge``。
+
+    避免 50MB 全文先全部塞进内存再判超限。``stream`` 一般是 ``UploadFile.file``
+    或本地文件 ``open(..., 'rb')``。
+    """
+    limit = NOVEL_MAX_MB * 1024 * 1024
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            # 释放已读内容后立刻抛错
+            parts.clear()
+            raise NovelTooLarge(f"文件大小超过 {NOVEL_MAX_MB} MB 限制")
+        parts.append(chunk)
+    return b"".join(parts)
 
 
 def _write_text(path: Path, text: str) -> int:
@@ -321,19 +352,29 @@ def get_novel_detail(novel_id: int) -> NovelDetail:
 
 
 def _next_title(title: str) -> str:
-    """如果书名重复，自动追加 (1)(2)…"""
+    """如果书名重复，自动追加 (1)(2)…
+
+    候选序列是 ``base``、``base (1)``、``base (2)``…，找到第一个没被占用的。
+    """
     base = title.strip()
-    candidate = base
-    suffix = 1
+    if not base:
+        return "未命名小说"
     with get_connection() as conn:
+        # 先试 base 本身
+        if not conn.execute(
+            "SELECT 1 FROM novels WHERE title = ?", (base,)
+        ).fetchone():
+            return base
+        # 否则从 (1) 开始递增
+        suffix = 1
         while True:
+            candidate = f"{base} ({suffix})"
             row = conn.execute(
                 "SELECT 1 FROM novels WHERE title = ?", (candidate,)
             ).fetchone()
             if row is None:
                 return candidate
             suffix += 1
-            candidate = f"{base} ({suffix})"
 
 
 def _insert_novel_row(
@@ -386,12 +427,23 @@ def create_novel_from_bytes(
     source_filename: str,
     title: str | None = None,
     author: str | None = None,
+    replace: bool = False,
 ) -> NovelOut:
     _ensure_size(len(raw))
     text, encoding = _decode_bytes(raw)
     text = _normalize_text(text)
 
     final_title = (title or "").strip() or Path(source_filename).stem or "未命名小说"
+
+    # replace=True 时：先查找同书名的旧记录，删除（包括其素材）
+    if replace:
+        with get_connection() as conn:
+            old = conn.execute(
+                "SELECT id FROM novels WHERE title = ?", (final_title,)
+            ).fetchall()
+        for row in old:
+            delete_novel(int(row["id"]))
+
     final_title = _next_title(final_title)
 
     novel_id = _insert_novel_row(
@@ -420,6 +472,7 @@ def create_novel_from_path(
     src_path: str,
     title: str | None = None,
     author: str | None = None,
+    replace: bool = False,
 ) -> NovelOut:
     if not NOVEL_IMPORT_ENABLED:
         raise NovelImportDisabled("本地路径导入已被禁用")
@@ -438,7 +491,42 @@ def create_novel_from_path(
         source_filename=path.name,
         title=title,
         author=author,
+        replace=replace,
     )
+
+
+def create_empty_novel(
+    *,
+    title: str,
+    author: str = "",
+    remark: str = "",
+) -> NovelOut:
+    """创建一本空书（不要求上传 txt）。AI 创作模块的入口。
+
+    - 在磁盘上落地占位 .txt（含 UTF-8 BOM + 一个换行符），后续章节追加即可。
+    - 初始 chapter_count=0，parse_status='ready'（无内容可解析）。
+    """
+    final_title = _next_title(title)
+    novel_id = _insert_novel_row(
+        title=final_title,
+        author=author.strip(),
+        source_filename="",
+        encoding="utf-8",
+        size_bytes=0,
+        total_chars=0,
+    )
+    # 写入空文件（保证 storage_path 真实存在）
+    path = _storage_path(novel_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE novels SET remark = ?, parse_status='ready', "
+            "chapter_count=0, updated_at = ? WHERE id = ?",
+            (remark, utcnow_iso(), novel_id),
+        )
+    return get_novel(novel_id)
 
 
 def update_novel(novel_id: int, payload: NovelUpdate) -> NovelOut:
@@ -463,6 +551,8 @@ def update_novel(novel_id: int, payload: NovelUpdate) -> NovelOut:
 
 
 def delete_novel(novel_id: int) -> None:
+    import shutil
+
     with db_session() as conn:
         row = conn.execute(
             "SELECT storage_path FROM novels WHERE id = ?", (novel_id,)
@@ -477,6 +567,16 @@ def delete_novel(novel_id: int) -> None:
             os.remove(storage_path)
         except FileNotFoundError:
             pass
+        except OSError:
+            pass
+
+    # 清理该小说的所有素材目录（每个 job_id 一个子目录）
+    from core.config import MATERIAL_STORAGE_DIR
+
+    novel_root = Path(MATERIAL_STORAGE_DIR) / str(novel_id)
+    if novel_root.exists():
+        try:
+            shutil.rmtree(novel_root, ignore_errors=True)
         except OSError:
             pass
 
@@ -549,13 +649,13 @@ def get_chapter_content(novel_id: int, chapter_id: int) -> ChapterContent:
         ).fetchone()
 
     return ChapterContent(
-        id=row["id"],
-        novel_id=row["novel_id"],
+        id=make_chapter(row["id"]),
+        novel_id=make_novel(row["novel_id"]),
         order_index=row["order_index"],
         title=row["title"],
         content=content,
-        prev_id=prev_row["id"] if prev_row else None,
-        next_id=next_row["id"] if next_row else None,
+        prev_id=make_chapter(prev_row["id"]) if prev_row else None,
+        next_id=make_chapter(next_row["id"]) if next_row else None,
     )
 
 
@@ -577,34 +677,29 @@ def save_chapter_content(
     written = _write_text(_storage_path(novel_id), rebuilt)
 
     # 重算所有章节的 offset：保留原 title / anchor，仅按章节边界顺移
-    with get_connection() as conn:
-        chapter_rows = conn.execute(
-            "SELECT id, order_index, title, anchor, start_offset, end_offset "
-            "FROM novel_chapters WHERE novel_id = ? ORDER BY order_index ASC",
-            (novel_id,),
-        ).fetchall()
-
+    # 用 2 条 SQL 完成：1) 更新当前章节 + 所有 start > 当前 end 的章节；
+    # 2) 当前章节不参与自动顺移（因为 new_content 已经写进了新 offset）。
     delta = len(new_content) - (target["end_offset"] - target["start_offset"])
-    new_chapter_meta: list[tuple] = []
-    for row in chapter_rows:
-        start = row["start_offset"]
-        end = row["end_offset"]
-        if row["id"] == chapter_id:
-            end = end + delta
-        elif start > target["start_offset"]:
-            start += delta
-            end += delta
-        new_chapter_meta.append(
-            (start, end, end - start, row["id"], novel_id)
-        )
-
+    new_end_for_target = target["start_offset"] + len(new_content)
     now = utcnow_iso()
     with db_session() as conn:
-        conn.executemany(
-            "UPDATE novel_chapters SET start_offset = ?, end_offset = ?, char_count = ? "
-            "WHERE id = ? AND novel_id = ?",
-            new_chapter_meta,
+        # 1) 当前章节：仅 end_offset 变化，char_count 重算
+        conn.execute(
+            "UPDATE novel_chapters SET start_offset = ?, end_offset = ?, "
+            "char_count = ? WHERE id = ? AND novel_id = ?",
+            (target["start_offset"], new_end_for_target, len(new_content), chapter_id, novel_id),
         )
+        # 2) 顺移后续章节：start_offset += delta，end_offset += delta
+        if delta != 0:
+            conn.execute(
+                "UPDATE novel_chapters "
+                "SET start_offset = start_offset + ?, "
+                "    end_offset = end_offset + ?, "
+                "    char_count = MAX(end_offset + ? - start_offset, 0) "
+                "WHERE novel_id = ? AND start_offset > ?",
+                (delta, delta, delta, novel_id, target["start_offset"]),
+            )
+        # 3) 更新小说整体统计
         conn.execute(
             "UPDATE novels SET size_bytes = ?, total_chars = ?, "
             "content_version = content_version + 1, updated_at = ? WHERE id = ?",
@@ -643,7 +738,7 @@ def search_novel(novel_id: int, query: str, limit: int = 50) -> list[SearchHit]:
             continue
         hits.append(
             SearchHit(
-                chapter_id=row["id"],
+                chapter_id=make_chapter(row["id"]),
                 order_index=row["order_index"],
                 title=row["title"],
                 matches=matches,
@@ -695,6 +790,7 @@ __all__: Iterable[str] = (
     "get_novel_detail",
     "create_novel_from_bytes",
     "create_novel_from_path",
+    "create_empty_novel",
     "update_novel",
     "delete_novel",
     "parse_novel_task",

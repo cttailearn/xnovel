@@ -23,11 +23,22 @@ from typing import Any, Iterable
 
 from core.config import (
     EXTRACTION_CHUNK_CHARS,
+    EXTRACTION_CONCURRENCY,
     EXTRACTION_MAX_BLOCKS,
     EXTRACTION_OVERLAP_CHARS,
+    EXTRACTION_RESUME_ENABLED,
     MATERIAL_STORAGE_DIR,
 )
 from core.db import db_session, get_connection
+from core.id_types import (
+    make_block,
+    make_job,
+    make_material,
+    make_model,
+    make_novel,
+    parse_model,
+    parse_novel,
+)
 from schemas import (
     ExtractionBlockOut,
     ExtractionJobCreate,
@@ -131,17 +142,50 @@ def _set_job_state(
         f"UPDATE extraction_jobs SET {', '.join(assignments)} WHERE id = ?",
         params,
     )
+    # 同步推送到 SSE 订阅者（进程内）
+    _publish_progress(conn, job_id)
+
+
+def _publish_progress(conn: sqlite3.Connection, job_id: int) -> None:
+    """从当前数据库读取最新状态，发送到进度总线。"""
+    try:
+        row = conn.execute(
+            "SELECT id, status, progress, stage_label, total_blocks, "
+            "done_blocks, error_message, material_root, finished_at, updated_at "
+            "FROM extraction_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return
+    if row is None:
+        return
+    _PROGRESS_BUS.publish(
+        job_id,
+        {
+            "id": make_job(row["id"]),
+            "status": row["status"],
+            "progress": row["progress"] or 0.0,
+            "stage_label": row["stage_label"] or "",
+            "total_blocks": row["total_blocks"] or 0,
+            "done_blocks": row["done_blocks"] or 0,
+            "error_message": row["error_message"] or "",
+            "material_root": row["material_root"] or "",
+            "finished_at": row["finished_at"] or "",
+            "updated_at": row["updated_at"] or "",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
 # 任务 CRUD
 # ---------------------------------------------------------------------------
 def create_job(payload: ExtractionJobCreate) -> ExtractionJobOut:
-    novel = get_novel(payload.novel_id)
+    novel = get_novel(parse_novel(payload.novel_id))
     now = utcnow_iso()
     chunk_chars = payload.chunk_chars or EXTRACTION_CHUNK_CHARS
     overlap_chars = payload.overlap_chars if payload.overlap_chars is not None else EXTRACTION_OVERLAP_CHARS
     max_blocks = payload.max_blocks or EXTRACTION_MAX_BLOCKS
+    model_internal_id = parse_model(payload.model_id) if payload.model_id else None
     try:
         with db_session() as conn:
             cursor = conn.execute(
@@ -154,8 +198,8 @@ def create_job(payload: ExtractionJobCreate) -> ExtractionJobOut:
                 ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, '', 0, 0, '', '', ?, '', ?, ?)
                 """,
                 (
-                    novel.id,
-                    payload.model_id,
+                    parse_novel(novel.id),
+                    model_internal_id,
                     payload.job_name or f"{novel.title}-提取",
                     chunk_chars,
                     overlap_chars,
@@ -336,9 +380,9 @@ def _load_material_row(
 def _row_to_job(row: sqlite3.Row) -> ExtractionJobOut:
     blocks = list_blocks_for_job(row["id"])
     return ExtractionJobOut(
-        id=row["id"],
-        novel_id=row["novel_id"],
-        model_id=row["model_id"],
+        id=make_job(row["id"]),
+        novel_id=make_novel(row["novel_id"]),
+        model_id=make_model(row["model_id"]) if row["model_id"] else None,
         job_name=row["job_name"] or "",
         chunk_chars=row["chunk_chars"],
         overlap_chars=row["overlap_chars"],
@@ -360,9 +404,9 @@ def _row_to_job(row: sqlite3.Row) -> ExtractionJobOut:
 
 def _row_to_job_summary(row: sqlite3.Row) -> ExtractionJobSummary:
     return ExtractionJobSummary(
-        id=row["id"],
-        novel_id=row["novel_id"],
-        model_id=row["model_id"],
+        id=make_job(row["id"]),
+        novel_id=make_novel(row["novel_id"]),
+        model_id=make_model(row["model_id"]) if row["model_id"] else None,
         job_name=row["job_name"] or "",
         status=row["status"],
         progress=row["progress"] or 0.0,
@@ -380,8 +424,8 @@ def _row_to_job_summary(row: sqlite3.Row) -> ExtractionJobSummary:
 
 def _row_to_block(row: sqlite3.Row) -> ExtractionBlockOut:
     return ExtractionBlockOut(
-        id=row["id"],
-        job_id=row["job_id"],
+        id=make_block(row["id"]),
+        job_id=make_job(row["job_id"]),
         block_index=row["block_index"],
         start_offset=row["start_offset"],
         end_offset=row["end_offset"],
@@ -394,19 +438,42 @@ def _row_to_block(row: sqlite3.Row) -> ExtractionBlockOut:
 
 
 def _row_to_material(row: sqlite3.Row) -> MaterialFileOut:
+    raw = row["front_matter"] or ""
+    meta = _parse_front_matter(raw)
     return MaterialFileOut(
-        id=row["id"],
-        job_id=row["job_id"],
-        novel_id=row["novel_id"],
+        id=make_material(row["id"]),
+        job_id=make_job(row["job_id"]),
+        novel_id=make_novel(row["novel_id"]),
         rel_path=row["rel_path"],
         category=row["category"] or "",
         title=row["title"] or "",
         phase=row["phase"],
         char_count=row["char_count"] or 0,
-        front_matter=row["front_matter"] or "",
+        front_matter=raw,
+        front_matter_meta=meta,
         created_at=row["created_at"] or "",
         updated_at=row["updated_at"] or "",
     )
+
+
+def _parse_front_matter(raw: str) -> dict[str, Any]:
+    """解析 front_matter：JSON 优先，回退老格式 ``key=value;key=value``。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    # 尝试 JSON
+    if raw.startswith("{"):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    # 兼容老格式 "category=xxx;key=yyy"
+    out: dict[str, Any] = {}
+    for piece in raw.split(";"):
+        if "=" in piece:
+            k, v = piece.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
 
 
 def list_blocks_for_job(job_id: int) -> list[ExtractionBlockOut]:
@@ -421,11 +488,16 @@ def list_blocks_for_job(job_id: int) -> list[ExtractionBlockOut]:
 # ---------------------------------------------------------------------------
 # 路径解析
 # ---------------------------------------------------------------------------
-def _novel_root(novel_id: int) -> Path:
+def _novel_root(novel_id) -> Path:
+    """按小说内部主键计算素材库根目录。``novel_id`` 接受 ``int`` 或 public_id 字符串。"""
+    if isinstance(novel_id, str):
+        novel_id = parse_novel(novel_id)
     return Path(MATERIAL_STORAGE_DIR) / str(novel_id)
 
 
-def _job_root(novel_id: int, job_id: int) -> Path:
+def _job_root(novel_id, job_id: int) -> Path:
+    if isinstance(novel_id, str):
+        novel_id = parse_novel(novel_id)
     return _novel_root(novel_id) / f"job_{job_id}"
 
 
@@ -433,23 +505,111 @@ def _job_root(novel_id: int, job_id: int) -> Path:
 # 任务执行（同步入口）
 # ---------------------------------------------------------------------------
 def run_job(job_id: int) -> ExtractionJobOut:
-    """同步执行任务。建议在 BackgroundTasks 中调用。"""
-    try:
-        job = get_job(job_id)
-    except ExtractionNotFound:
-        return None  # type: ignore[return-value]
+    """同步执行任务。建议在 BackgroundTasks 中调用。
 
-    try:
-        _run_job_inner(job_id, job)
-    except Exception as exc:  # noqa: BLE001 - 任何异常都要落库
-        import traceback as _tb
-        _tb.print_exc()
-        _fail_job(job_id, f"未捕获异常：{exc}")
+    实现策略：在独立的 daemon 线程里执行 ``_run_job_inner``，避免长时间
+    占用 FastAPI worker 线程，让 ``/health`` 等接口可以并发响应。
+    调用方无需关心线程——本函数会立即返回，任务在后台推进。
+    """
+    import threading
+
+    def _runner() -> None:
+        try:
+            job = get_job(job_id)
+        except ExtractionNotFound:
+            return
+        try:
+            _run_job_inner(job_id, job)
+        except Exception as exc:  # noqa: BLE001 - 任何异常都要落库
+            import traceback as _tb
+            _tb.print_exc()
+            # 直接展示异常信息（已包含类型 + msg），不要再包一层「未捕获异常：」前缀
+            _fail_job(job_id, f"{type(exc).__name__}: {exc}")
+
+    threading.Thread(target=_runner, daemon=True, name=f"ext-job-{job_id}").start()
     return get_job(job_id)
 
 
+# ---------------------------------------------------------------------------
+# 进度发布（用于 SSE 实时推送）
+# ---------------------------------------------------------------------------
+class JobProgressBus:
+    """按 job_id 维护一组订阅者（同步队列），用于 SSE 实时推送进度。
+
+    特点：
+    - 极简实现：每个订阅者持有一个 ``queue.Queue``；
+    - 后台任务每写一次状态，会 ``publish`` 给所有订阅者；
+    - 订阅者退出（生成器关闭）时自动从订阅集中移除，避免内存泄漏；
+    - 进程内有效（不跨进程），单实例部署够用；多 worker 部署需改用 Redis。
+    """
+
+    def __init__(self) -> None:
+        self._subs: dict[int, set["queue.Queue[str]"]] = {}
+        # 缓存最后一次状态，新订阅者能立即拿到（replay）
+        self._last: dict[int, dict] = {}
+
+    def subscribe(self, job_id: int) -> "queue.Queue[str]":
+        import queue
+
+        q: "queue.Queue[str]" = queue.Queue(maxsize=64)
+        with _BUS_LOCK:
+            self._subs.setdefault(job_id, set()).add(q)
+            last = self._last.get(job_id)
+        if last is not None:
+            q.put(_format_sse(last))
+        return q
+
+    def unsubscribe(self, job_id: int, q: "queue.Queue[str]") -> None:
+        with _BUS_LOCK:
+            subs = self._subs.get(job_id)
+            if subs is not None:
+                subs.discard(q)
+                if not subs:
+                    self._subs.pop(job_id, None)
+
+    def publish(self, job_id: int, snapshot: dict) -> None:
+        import json as _json
+
+        with _BUS_LOCK:
+            self._last[job_id] = snapshot
+            subs = list(self._subs.get(job_id, ()))
+        if not subs:
+            return
+        payload = _format_sse(snapshot)
+        for q in subs:
+            try:
+                q.put_nowait(payload)
+            except Exception:  # noqa: BLE001 - 队列满时丢弃最旧
+                try:
+                    q.get_nowait()
+                except Exception:
+                    pass
+                try:
+                    q.put_nowait(payload)
+                except Exception:
+                    pass
+
+    def get_snapshot(self, job_id: int) -> dict | None:
+        with _BUS_LOCK:
+            return self._last.get(job_id)
+
+
+import queue  # noqa: E402
+import threading as _threading  # noqa: E402
+
+_BUS_LOCK = _threading.RLock()
+_PROGRESS_BUS = JobProgressBus()
+
+
+def _format_sse(snapshot: dict) -> str:
+    """把进度快照序列化为 SSE 文本帧。"""
+    import json as _json
+
+    return f"event: progress\ndata: {_json.dumps(snapshot, ensure_ascii=False)}\n\n"
+
+
 def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
-    novel = get_novel(job.novel_id)
+    novel = get_novel(parse_novel(job.novel_id))
     try:
         text = _read_text(novel)
     except NovelInvalidFile as exc:
@@ -466,7 +626,7 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
             error_message="",
         )
 
-    chapters = _safe_list_chapters_with_offsets(job.novel_id)
+    chapters = _safe_list_chapters_with_offsets(parse_novel(job.novel_id))
     blocks = split_text_into_blocks(
         text,
         chunk_chars=job.chunk_chars,
@@ -478,74 +638,214 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
         _fail_job(job_id, "未能切分出任何块，请检查文本内容")
         return
 
-    # 1) 持久化分块
+    # 1) 持久化分块（如果开启续跑，已 done 的分块保留 result_json）
     now = utcnow_iso()
     with db_session() as conn:
-        conn.execute("DELETE FROM extraction_blocks WHERE job_id = ?", (job_id,))
-        conn.executemany(
-            """
-            INSERT INTO extraction_blocks (
-                job_id, block_index, start_offset, end_offset, char_count,
-                chapter_range, status, result_json, error_message, attempts,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', '', 0, ?, ?)
-            """,
-            [
-                (
-                    job_id,
-                    b.index,
-                    b.start_offset,
-                    b.end_offset,
-                    b.char_count,
-                    b.chapter_range,
-                    now,
-                    now,
+        if not EXTRACTION_RESUME_ENABLED:
+            conn.execute("DELETE FROM extraction_blocks WHERE job_id = ?", (job_id,))
+        # 已有分块：UPDATE start/end/charcount；没有：INSERT pending
+        for b in blocks:
+            existing = conn.execute(
+                "SELECT id, status, result_json FROM extraction_blocks "
+                "WHERE job_id = ? AND block_index = ?",
+                (job_id, b.index),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO extraction_blocks (
+                        job_id, block_index, start_offset, end_offset, char_count,
+                        chapter_range, status, result_json, error_message, attempts,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', '', '', 0, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        b.index,
+                        b.start_offset,
+                        b.end_offset,
+                        b.char_count,
+                        b.chapter_range,
+                        now,
+                        now,
+                    ),
                 )
-                for b in blocks
-            ],
-        )
+            else:
+                conn.execute(
+                    "UPDATE extraction_blocks SET start_offset=?, end_offset=?, "
+                    "char_count=?, chapter_range=?, updated_at=? "
+                    "WHERE id = ?",
+                    (
+                        b.start_offset,
+                        b.end_offset,
+                        b.char_count,
+                        b.chapter_range,
+                        now,
+                        existing["id"],
+                    ),
+                )
+        # 计算已有多少 done 块（用于断点续跑）
+        done_count_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM extraction_blocks "
+            "WHERE job_id = ? AND status = 'done'",
+            (job_id,),
+        ).fetchone()
+        initial_done = int(done_count_row["cnt"] or 0)
         _set_job_state(
             conn,
             job_id,
             status="extracting",
-            stage_label="抽取分块…",
+            stage_label=(
+                f"抽取分块（已续跑 {initial_done} 块）…"
+                if initial_done
+                else "抽取分块…"
+            ),
             total_blocks=len(blocks),
-            done_blocks=0,
-            progress=0.05,
+            done_blocks=initial_done,
+            progress=0.05 + 0.55 * (initial_done / max(1, len(blocks))),
         )
 
-    # 2) 第一轮：逐块抽取
-    per_block_results: list[dict[str, Any]] = []
-    for block_index, block in enumerate(blocks):
-        if _is_cancelled(job_id):
-            return get_job(job_id)
-        result = _extract_one_block(novel, block, job.model_id)
-        per_block_results.append(result)
-        done = block_index + 1
-        progress = 0.05 + 0.55 * (done / max(1, len(blocks)))
-        with db_session() as conn:
-            conn.execute(
-                "UPDATE extraction_blocks SET status=?, result_json=?, attempts=?, "
-                "error_message=?, updated_at=? "
-                "WHERE job_id=? AND block_index=?",
-                (
-                    "done",
-                    json.dumps(result, ensure_ascii=False),
-                    1,
-                    "",
-                    utcnow_iso(),
-                    job_id,
-                    block_index,
-                ),
-            )
-            _set_job_state(
-                conn,
-                job_id,
-                status="extracting",
-                stage_label=f"抽取 {done}/{len(blocks)}",
-                done_blocks=done,
-                progress=progress,
-            )
+    # 2) 第一轮：并发抽取（已 done 的分块会作为 checkpoint 跳过）
+    import asyncio
+    import concurrent.futures
+
+    per_block_results: list[dict[str, Any] | None] = [None] * len(blocks)
+
+    def _load_existing(index: int) -> dict[str, Any] | None:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, result_json FROM extraction_blocks "
+                "WHERE job_id = ? AND block_index = ?",
+                (job_id, index),
+            ).fetchone()
+        if not row or row["status"] != "done" or not row["result_json"]:
+            return None
+        try:
+            return json.loads(row["result_json"])
+        except json.JSONDecodeError:
+            return None
+
+    def _extract_sync(idx: int, block) -> tuple[dict[str, Any], bool]:
+        """单块抽取（在线程池里跑）。
+
+        返回 ``(result, from_checkpoint)``：from_checkpoint 为 True 表示
+        本次直接复用了数据库里已有的 result_json，不需要再写一次。
+        """
+        if EXTRACTION_RESUME_ENABLED:
+            existing = _load_existing(idx)
+            if existing is not None:
+                return existing, True
+        return _extract_one_block(novel, block, job.model_id), False
+
+    async def _run_all_async() -> None:
+        sem = asyncio.Semaphore(EXTRACTION_CONCURRENCY)
+        loop = asyncio.get_running_loop()
+        completed = 0
+
+        async def _one(idx: int, block) -> None:
+            nonlocal completed
+            async with sem:
+                if _is_cancelled(job_id):
+                    return
+                result, from_checkpoint = await loop.run_in_executor(
+                    None, _extract_sync, idx, block
+                )
+                if _is_cancelled(job_id):
+                    return
+                per_block_results[idx] = result
+                completed += 1
+                err_msg = (
+                    result.get("_error", "") if isinstance(result, dict) else ""
+                )
+                block_status = "done" if not err_msg else "failed"
+                if not from_checkpoint:
+                    with db_session() as conn:
+                        conn.execute(
+                            "UPDATE extraction_blocks SET status=?, result_json=?, "
+                            "attempts=attempts+1, error_message=?, updated_at=? "
+                            "WHERE job_id=? AND block_index=?",
+                            (
+                                block_status,
+                                json.dumps(result, ensure_ascii=False),
+                                err_msg,
+                                utcnow_iso(),
+                                job_id,
+                                idx,
+                            ),
+                        )
+                done_now = initial_done + completed
+                progress = 0.05 + 0.55 * (done_now / max(1, len(blocks)))
+                with db_session() as conn:
+                    _set_job_state(
+                        conn,
+                        job_id,
+                        status="extracting",
+                        stage_label=f"抽取 {done_now}/{len(blocks)}",
+                        done_blocks=done_now,
+                        progress=progress,
+                    )
+
+        await asyncio.gather(*(_one(i, b) for i, b in enumerate(blocks)))
+
+    def _run_all_threadpool() -> None:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=EXTRACTION_CONCURRENCY
+        ) as ex:
+            futures = {
+                ex.submit(_extract_sync, i, b): i for i, b in enumerate(blocks)
+            }
+            done_count = 0
+            for fut in concurrent.futures.as_completed(futures):
+                if _is_cancelled(job_id):
+                    break
+                idx = futures[fut]
+                result, from_checkpoint = fut.result()
+                per_block_results[idx] = result
+                done_count += 1
+                if not from_checkpoint:
+                    err_msg = (
+                        result.get("_error", "") if isinstance(result, dict) else ""
+                    )
+                    block_status = "done" if not err_msg else "failed"
+                    with db_session() as conn:
+                        conn.execute(
+                            "UPDATE extraction_blocks SET status=?, result_json=?, "
+                            "attempts=attempts+1, error_message=?, updated_at=? "
+                            "WHERE job_id=? AND block_index=?",
+                            (
+                                block_status,
+                                json.dumps(result, ensure_ascii=False),
+                                err_msg,
+                                utcnow_iso(),
+                                job_id,
+                                idx,
+                            ),
+                        )
+                done_now = initial_done + done_count
+                with db_session() as conn:
+                    _set_job_state(
+                        conn,
+                        job_id,
+                        status="extracting",
+                        stage_label=f"抽取 {done_now}/{len(blocks)}",
+                        done_blocks=done_now,
+                        progress=0.05
+                        + 0.55 * (done_now / max(1, len(blocks))),
+                    )
+
+    # FastAPI 的 sync BackgroundTask 会跑在 threadpool 里（独立线程，没有事件循环）
+    # 但如果调用方是 async 上下文（已存在事件循环），asyncio.run() 会抛 RuntimeError，
+    # 此时退化为纯线程池模式。
+    try:
+        asyncio.run(_run_all_async())
+    except RuntimeError:
+        _run_all_threadpool()
+
+    if _is_cancelled(job_id):
+        return get_job(job_id)
+
+    # 过滤：失败的 block 仍占位（聚合阶段会用 _error 字段识别）
+    per_block_results = [r for r in per_block_results if r is not None]
 
     if _is_cancelled(job_id):
         return get_job(job_id)
@@ -559,8 +859,8 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
             stage_label="聚合阶段…",
             progress=0.65,
         )
-    aggregates = _run_aggregates(novel, per_block_results, job.model_id)
-    main_character, supporting = _merge_characters(novel, per_block_results, job.model_id)
+    aggregates = _run_aggregates(novel, per_block_results, model_internal)
+    main_character, supporting = _merge_characters(novel, per_block_results, model_internal)
     aggregates["main_character"] = main_character
     aggregates["supporting_characters"] = supporting
 
@@ -592,6 +892,10 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
         now = utcnow_iso()
         for rel, category, key, char_count in written:
             title = rel.split("/")[-1].replace(".md", "")
+            # front_matter 改用 JSON 序列化（便于按字段检索）
+            front_matter_json = json.dumps(
+                {"category": category, "key": key}, ensure_ascii=False
+            )
             conn.execute(
                 """
                 INSERT INTO material_files (
@@ -601,13 +905,13 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
                 """,
                 (
                     job_id,
-                    novel.id,
+                    novel_internal,
                     rel,
                     category,
                     title,
                     "final",
                     char_count,
-                    f"category={category};key={key}",
+                    front_matter_json,
                     now,
                     now,
                 ),
@@ -708,11 +1012,16 @@ def _run_aggregates(
     per_block: list[dict[str, Any]],
     model_id: int | None,
 ) -> dict[str, Any]:
-    messages = render_aggregate_prompts(per_block)
+    """对分块结果做二次聚合。
+
+    注意：``render_aggregate_prompts`` 内部需要根据分块结果推断主角名作为种子
+    信息（某些聚合 prompt 会把「主角档案」嵌入），同时也需要用真实书名。
+    之前由 ``_retitle`` 二次替换「《未命名》」/「《{title}》」是脆弱的兜底。
+    现在直接传入 ``novel.title``，让模板以真实书名渲染。
+    """
+    messages = render_aggregate_prompts(per_block, novel_title=novel.title)
     aggregates: dict[str, Any] = {}
     for key, msgs in messages.items():
-        # 同步替换 title 占位
-        msgs = _retitle(msgs, novel.title)
         try:
             data = chat_completion_json(msgs, model_id=model_id, temperature=0.3)
         except (LLMError, json.JSONDecodeError) as exc:
@@ -721,16 +1030,6 @@ def _run_aggregates(
             data = {"_raw": str(data)}
         aggregates[key] = data
     return aggregates
-
-
-def _retitle(messages: list[dict[str, str]], title: str) -> list[dict[str, str]]:
-    fixed: list[dict[str, str]] = []
-    for m in messages:
-        content = m.get("content", "")
-        content = content.replace("《未命名》", f"《{title}》")
-        content = content.replace("《{title}》", f"《{title}》")
-        fixed.append({**m, "content": content})
-    return fixed
 
 
 # ---------------------------------------------------------------------------

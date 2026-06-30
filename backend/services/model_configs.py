@@ -14,6 +14,7 @@ import urllib.request
 from typing import Any
 
 from core.db import db_session, get_connection
+from core.id_types import make_model
 from schemas import (
     ModelConfigCreate,
     ModelConfigOut,
@@ -67,7 +68,7 @@ __all__ = [
 def _row_to_out(row: sqlite3.Row) -> ModelConfigOut:
     api_key = row["api_key"] or ""
     return ModelConfigOut(
-        id=row["id"],
+        id=make_model(row["id"]),
         name=row["name"],
         model_name=row["model_name"],
         base_url=row["base_url"] or "",
@@ -127,7 +128,7 @@ def list_models(
 
     with get_connection() as conn:
         rows = conn.execute(sql, params).fetchall()
-    return {str(r["id"]): _row_to_out(r) for r in rows}
+    return {make_model(r["id"]): _row_to_out(r) for r in rows}
 
 
 def list_models_array(
@@ -241,12 +242,192 @@ def delete_model(model_id: int) -> None:
 # ---------------------------------------------------------------------------
 # Connectivity probing
 # ---------------------------------------------------------------------------
+# 探测分两步：先按 provider_type 选择"请求协议"（url/body），再按 provider_type
+# 选择"响应解析器"。这样如果未来某模型接 anthropic 协议、返回的却是 OpenAI 形态，
+# 只需要替换响应解析器即可，请求构造层不会动。
+
+# 提示词刻意取最短的 ``hi``：减少模型在"思考"阶段的 token 消耗，避免把
+# ``max_tokens`` 预算全部花在 thinking 块上、留不下正文。
+_TEST_MESSAGES = [{"role": "user", "content": "hi"}]
+# 256 给思考 + 正文都留出余量；deepseek 等启用 extended thinking 的代理会在
+# ``max_tokens`` 内同时塞 ``thinking`` 和 ``text`` 块，64 经常只够思考。
+_TEST_MAX_TOKENS = 256
+
+
+def _build_request_for_provider(
+    model: ModelConfigOut, base_url: str
+) -> tuple[str, dict[str, Any]]:
+    """按 ``provider_type`` 构造对应协议的请求体。
+
+    返回 ``(url, body)``。
+    - ``anthropic`` → Messages API（``/v1/messages``，必须 ``max_tokens``）
+    - ``openai``    → Chat Completions（``/chat/completions``，``stream=false``）
+    - 其它          → 自定义 HTTP（使用 ``request_path``）
+    """
+    if model.provider_type == "anthropic":
+        url = f"{base_url}/v1/messages"
+        body: dict[str, Any] = {
+            "model": model.model_name,
+            "max_tokens": _TEST_MAX_TOKENS,
+            "messages": list(_TEST_MESSAGES),
+            **model.parameters,
+        }
+        return url, body
+
+    if model.provider_type == "openai":
+        url = f"{base_url}/chat/completions"
+        body = {
+            "model": model.model_name,
+            "messages": list(_TEST_MESSAGES),
+            "max_tokens": _TEST_MAX_TOKENS,
+            "stream": False,
+            **model.parameters,
+        }
+        return url, body
+
+    # 其它全部走自定义 HTTP：按配置的 request_path 发 POST
+    path = (model.request_path or "/").strip() or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    url = f"{base_url}{path}"
+    body = {"model": model.model_name, **model.parameters}
+    return url, body
+
+
+def _parse_reply_for_provider(
+    provider_type: str, payload: dict[str, Any]
+) -> tuple[str, str, dict[str, Any] | None]:
+    """按 ``provider_type`` 选择对应的响应解析协议。
+
+    返回 ``(text, thinking, debug)``：
+    - ``text``      → 用户可见的正文（``text`` 块）
+    - ``thinking``  → 模型的推理/思考内容（``thinking`` 块），与正文分开
+    - ``debug``     → 仅当正文为空时携带原始形态，便于排查
+    """
+    if provider_type == "anthropic":
+        return _parse_anthropic_reply(payload)
+    if provider_type == "openai":
+        return _parse_openai_reply(payload)
+    return _parse_custom_reply(payload)
+
+
+def _parse_anthropic_reply(
+    payload: dict[str, Any]
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Anthropic Messages 响应解析。
+
+    把 ``text`` 块与 ``thinking`` 块分开返回，便于前端区分正文与思考过程。
+    兼容 ``content`` 为字符串、数组（含 text/thinking/未知 type）的情况。
+    """
+    if not payload:
+        return "", "", None
+
+    raw_content = payload.get("content")
+    if isinstance(raw_content, str) and raw_content.strip():
+        return raw_content.strip(), "", None
+    if isinstance(raw_content, list) and raw_content:
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        block_types: list[str] = []
+        for blk in raw_content:
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            block_types.append(str(btype))
+            if btype == "text":
+                seg_text = blk.get("text")
+                if isinstance(seg_text, str):
+                    text_parts.append(seg_text)
+            elif btype == "thinking":
+                # Anthropic 扩展思考块的字段名是 ``thinking``（不是 ``text``），
+                # 兼容部分代理只填 ``text`` 的情况。
+                seg_text = blk.get("thinking")
+                if not isinstance(seg_text, str):
+                    seg_text = blk.get("text")
+                if isinstance(seg_text, str):
+                    thinking_parts.append(seg_text)
+            elif isinstance(blk.get("text"), str):
+                # 兜底：未知 type 仍有 text 字段
+                text_parts.append(blk["text"])
+        text_joined = "".join(text_parts).strip()
+        thinking_joined = "".join(thinking_parts).strip()
+        if text_joined or thinking_joined:
+            return text_joined, thinking_joined, None
+        return "", "", {"protocol": "anthropic", "content_kind": "list",
+                        "block_types": block_types}
+    return "", "", {"protocol": "anthropic",
+                    "content_kind": type(raw_content).__name__}
+
+
+def _parse_openai_reply(
+    payload: dict[str, Any]
+) -> tuple[str, str, dict[str, Any] | None]:
+    """OpenAI Chat Completions 响应解析。
+
+    兼容 ``choices[0].message.content``（字符串 / 多模态数组）以及 DeepSeek-R1
+    风格放在 ``choices[0].message.reasoning_content`` 的思考字段。
+    """
+    if not payload:
+        return "", "", None
+
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message = first.get("message") or {}
+        text = message.get("content")
+        thinking = ""
+        # DeepSeek-R1 / 兼容代理常把思考放在 reasoning_content 字段
+        rc = message.get("reasoning_content")
+        if isinstance(rc, str):
+            thinking = rc.strip()
+
+        if isinstance(text, str) and text.strip():
+            return text.strip(), thinking, None
+        if isinstance(text, list):
+            joined = "".join(
+                seg.get("text", "")
+                for seg in text
+                if isinstance(seg, dict) and seg.get("type") in {"text", None}
+            ).strip()
+            if joined:
+                return joined, thinking, None
+        return "", thinking, {"protocol": "openai", "reason": "no_text_in_choices"}
+
+    return "", "", {"protocol": "openai", "reason": "no_choices_field",
+                    "keys": list(payload.keys())[:20]}
+
+
+def _parse_custom_reply(
+    payload: dict[str, Any]
+) -> tuple[str, str, dict[str, Any] | None]:
+    """自定义 HTTP 响应解析：依次尝试常见字段。"""
+    if not payload:
+        return "", "", None
+
+    # 优先尝试 OpenAI / Anthropic 形态（避免常见代理被误归类为"自定义"）
+    text, thinking, _ = _parse_openai_reply(payload)
+    if text or thinking:
+        return text, thinking, None
+    text, thinking, _ = _parse_anthropic_reply(payload)
+    if text or thinking:
+        return text, thinking, None
+
+    # 再尝试通用字段
+    for key in ("content", "text", "output", "reply", "message", "completion"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip(), "", None
+
+    return "", "", {"protocol": "custom", "keys": list(payload.keys())[:20]}
+
+
 def _http_probe(
     url: str,
     headers: dict[str, str],
     method: str = "GET",
     body: dict[str, Any] | None = None,
     timeout: float = 8.0,
+    provider_type: str | None = None,
 ) -> ModelConfigTestResult:
     """Synchronous HTTP probe using urllib so we don't pull in extra deps."""
     data: bytes | None = None
@@ -293,10 +474,18 @@ def _http_probe(
         )
 
     sample: dict[str, Any] | None = None
+    content = ""
+    thinking = ""
     try:
         parsed = json.loads(raw) if raw else None
         if isinstance(parsed, dict):
             sample = {"keys": list(parsed.keys())[:20]}
+            if provider_type is not None:
+                content, thinking, debug = _parse_reply_for_provider(
+                    provider_type, parsed
+                )
+                if not content and debug is not None:
+                    sample["reply_debug"] = debug
         elif isinstance(parsed, list):
             sample = {"count": len(parsed), "first": parsed[:3]}
         else:
@@ -309,6 +498,8 @@ def _http_probe(
         status_code=status,
         elapsed_ms=elapsed,
         message="连接成功" if 200 <= status < 400 else f"HTTP {status}",
+        content=content,
+        thinking=thinking,
         sample=sample,
     )
 
@@ -332,33 +523,15 @@ def _probe_for_model(
     if not base_url:
         return ModelConfigTestResult(ok=False, message="base_url 未配置")
 
-    if model.provider_type == "openai":
-        url = f"{base_url}/chat/completions"
-        body = {
-            "model": model.model_name,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 8,
-            "stream": False,
-            **model.parameters,
-        }
-        return _http_probe(url, headers=headers, method="POST", body=body)
-    if model.provider_type == "anthropic":
-        url = f"{base_url}/v1/messages"
-        body = {
-            "model": model.model_name,
-            "max_tokens": 8,
-            "messages": [{"role": "user", "content": "ping"}],
-            **model.parameters,
-        }
-        return _http_probe(url, headers=headers, method="POST", body=body)
-
-    # custom_http: ping the configured request_path so headers are exercised.
-    path = (model.request_path or "/").strip() or "/"
-    if not path.startswith("/"):
-        path = "/" + path
-    url = f"{base_url}{path}"
-    body = {"model": model.model_name, **model.parameters}
-    return _http_probe(url, headers=headers, method="POST", body=body)
+    # 按 provider_type 选定协议后构造请求，再交给通用 HTTP 探测执行。
+    url, body = _build_request_for_provider(model, base_url)
+    return _http_probe(
+        url,
+        headers=headers,
+        method="POST",
+        body=body,
+        provider_type=model.provider_type,
+    )
 
 
 def test_model(
@@ -375,7 +548,7 @@ def test_model(
     else:
         assert payload is not None, "model_id 与 payload 必须至少提供一个"
         model = ModelConfigOut(
-            id=0,
+            id="mdl_0",  # 仅作占位（未持久化）
             name=payload.name,
             model_name=payload.model_name,
             base_url=payload.base_url,

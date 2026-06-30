@@ -56,6 +56,20 @@
         <header class="mlib__tree-head">
           <strong>素材</strong>
           <span class="muted">{{ filteredMaterials.length }} / {{ materials.length }}</span>
+          <div style="display: flex; gap: 4px;">
+            <button
+              class="btn btn--ghost btn--xs"
+              type="button"
+              @click="expandAll()"
+              title="全展开"
+            >▾</button>
+            <button
+              class="btn btn--ghost btn--xs"
+              type="button"
+              @click="collapseAll()"
+              title="全收起"
+            >▸</button>
+          </div>
         </header>
         <div v-if="!filteredMaterials.length" class="empty">
           <p v-if="!selectedNovelId">请先选择小说</p>
@@ -76,13 +90,14 @@
             <ul v-if="openCats[cat.name]" class="mlib__cat-files">
               <li
                 v-for="m in cat.files"
-                :key="m.rel_path"
+                :key="`${m.job_id}-${m.rel_path}`"
                 class="mlib__file"
-                :class="{ 'mlib__file--active': currentMaterial?.rel_path === m.rel_path }"
+                :class="{ 'mlib__file--active': currentMaterial && currentMaterial.job_id === m.job_id && currentMaterial.rel_path === m.rel_path }"
                 @click="selectMaterial(m)"
               >
                 <span class="dot"></span>
-                <span class="label">{{ m.title }}</span>
+                <span class="label" v-html="highlightMatch(m.title)"></span>
+                <span class="badge">#{{ m.job_id }}</span>
                 <span class="badge">{{ m.char_count }} 字</span>
               </li>
             </ul>
@@ -494,6 +509,18 @@ function toggleCat(name) {
   openCats.value[name] = !openCats.value[name];
 }
 
+function expandAll() {
+  for (const c of groupedMaterials.value) {
+    openCats.value[c.name] = true;
+  }
+}
+
+function collapseAll() {
+  for (const c of groupedMaterials.value) {
+    openCats.value[c.name] = false;
+  }
+}
+
 // 滚动同步
 function onEditorScroll() {
   if (isSyncingScroll.value || viewMode.value !== "split" || !previewEl.value) return;
@@ -555,6 +582,20 @@ function escapeHtml(s) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function highlightMatch(text) {
+  const kw = (searchText.value || "").trim();
+  if (!kw) return escapeHtml(text);
+  try {
+    const re = new RegExp(
+      kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+      "gi"
+    );
+    return escapeHtml(text).replace(re, (m) => `<mark>${m}</mark>`);
+  } catch {
+    return escapeHtml(text);
+  }
 }
 
 function renderMarkdown(src) {
@@ -773,6 +814,12 @@ onMounted(async () => {
 .mlib__file--active .dot { background: var(--accent); }
 .mlib__file .label {
   flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mlib__file .label :deep(mark) {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+  border-radius: 2px;
+  padding: 0 1px;
 }
 .mlib__file .badge {
   font-size: 10px; padding: 1px 5px; border-radius: 3px;
