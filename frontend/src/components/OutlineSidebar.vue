@@ -76,6 +76,7 @@ const openMap = reactive({
   plot: false,
   chapters: true,
   generation: true,
+  story: true,
   extraction: true,
   skills: false,
 });
@@ -143,6 +144,17 @@ const nodes = computed(() => {
       children: [
         { id: "gen-new", label: "章节生成" },
         { id: "gen-history", label: "创作历史" },
+      ],
+    },
+    {
+      id: "story",
+      label: "故事档案",
+      icon: "✎",
+      count: "",
+      children: [
+        { id: "story-files", label: "项目文件 (Prompt Pack)" },
+        { id: "story-deslop", label: "去 AI 味" },
+        { id: "story-import", label: "逆向导入" },
       ],
     },
     {

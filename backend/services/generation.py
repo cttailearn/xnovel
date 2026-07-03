@@ -386,6 +386,40 @@ def run_generation(generation_id: int) -> None:
         # 把大纲同步到每章的 title（用户在前端能直接看到每章标题）
         _apply_outline_to_chapters(generation_id, outline)
 
+        # 把大纲同步到 project_artifacts（oh-story 体系）
+        # 路径：``大纲/大纲.md``，kind=outline，source=ai_generated
+        try:
+            from services.story_artifacts import upsert_artifact
+            from schemas import ProjectArtifactCreate
+            outline_md_lines = [f"# {novel_title} · 大纲\n"]
+            for i, item in enumerate(outline):
+                outline_md_lines.append(f"## 第 {i + 1} 章 · {item['title']}")
+                if item.get("beat"):
+                    outline_md_lines.append(f"- 节拍：{item['beat']}")
+                if item.get("synopsis"):
+                    outline_md_lines.append(f"- 梗概：{item['synopsis']}")
+                if item.get("foreshadowing"):
+                    outline_md_lines.append("- 伏笔：")
+                    outline_md_lines.extend(
+                        f"  - {f}" for f in item["foreshadowing"] if isinstance(f, str)
+                    )
+                outline_md_lines.append("")
+            upsert_artifact(
+                parse_novel(novel.id),
+                ProjectArtifactCreate(
+                    rel_path="大纲/大纲.md",
+                    kind="outline",
+                    title=f"{novel_title} · 大纲",
+                    content="\n".join(outline_md_lines),
+                    source="ai_generated",
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            import logging as _logging
+            _logging.getLogger("generation").warning(
+                "project_artifacts 大纲写回失败: %s", exc
+            )
+
         # ====== 阶段 2: 逐章生成正文 + 增量提取 ======
         n = len(outline)
         for idx, item in enumerate(outline):
@@ -796,6 +830,28 @@ def _write_one_chapter(
         content=content,
     )
 
+    # 2.5) 同步到 oh-story 项目文件体系（project_artifacts 表）
+    #   - 让用户能在「故事档案」面板直接看到本作品逐章正文
+    #   - 不依赖任何外置 LLM，纯落库
+    try:
+        from services.story_artifacts import upsert_artifact
+        from schemas import ProjectArtifactCreate
+        rel = f"正文/第{order_index + 1}章.md"
+        upsert_artifact(
+            novel_id,
+            ProjectArtifactCreate(
+                rel_path=rel,
+                kind="chapter",
+                title=title,
+                content=f"# {title}\n\n{content}\n",
+                source="ai_generated",
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 不影响主流程
+        import logging as _logging
+        _logging.getLogger("generation").warning("project_artifacts 章节写回失败: %s", exc)
+
     # 3) 把生成的 chapter_id 写回
     if chapter_public_id:
         chapter_internal_id = int(chapter_public_id.split("_", 1)[1])
@@ -839,10 +895,38 @@ def _tail_of_previous_chapter(novel_id: int, novel, max_chars: int) -> str:
 
 
 def _running_state_summary(novel_id: int) -> str:
-    """从最近一次素材库里读「主角」+「伏笔」拼成运行态摘要。
+    """从项目级 project_artifacts 读「设定/大纲/伏笔」拼成运行态摘要。
 
+    优先使用 oh-story 项目文件体系；老的 material_files 留作兜底。
     没有素材时返回空字符串（章节 prompt 仍可工作）。
     """
+    chunks: list[str] = []
+
+    # 1) 优先：project_artifacts（oh-story 体系）
+    try:
+        from services.story_artifacts import list_artifacts
+        arts = list_artifacts(novel_id)
+        for rel in (
+            "大纲/大纲.md",
+            "大纲/总览.md",
+            "大纲/节拍表.md",
+            "大纲/主角弧光.md",
+            "设定/题材定位.md",
+            "设定/世界观.md",
+            "设定/关系.md",
+            "设定/角色/主角.md",
+            "追踪/伏笔.md",
+        ):
+            a = next((x for x in arts if x.rel_path == rel), None)
+            if a and a.content:
+                chunks.append(f"## {rel}\n{a.content[:800]}")
+    except Exception:
+        pass
+
+    if chunks:
+        return "\n\n".join(chunks)
+
+    # 2) 兜底：旧 material_files
     try:
         from services.extraction import list_materials, read_material, ExtractionNotFound
 
@@ -852,11 +936,9 @@ def _running_state_summary(novel_id: int) -> str:
     if not materials:
         return ""
 
-    chunks: list[str] = []
     for rel in ("1_角色/主角.md", "3_情节库/伏笔与回收记录.md", "0_全局概览/核心梗概与主题.md"):
         try:
             txt = read_material(novel_id, rel)
-            # 只取前 800 字
             chunks.append(f"## {rel}\n{txt[:800]}")
         except ExtractionNotFound:
             continue

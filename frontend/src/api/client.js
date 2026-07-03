@@ -231,6 +231,43 @@ export const GenerationApi = {
     }),
 };
 
+// Prompt Pack / Workflow Pack API：项目级 long-lived 文件
+// 后端：/story/* （api/story.py + services/story_pack.py + services/story_artifacts.py）
+export const StoryApi = {
+  // Pack 元数据
+  listPacks: () => fc("/story/packs"),
+  getPack: (packId) => fc("/story/packs/" + packId),
+
+  // Project artifacts：与具体 novel_id 绑定
+  listArtifacts: (novelId, opts) => {
+    const q = opts?.kind ? "?kind=" + encodeURIComponent(opts.kind) : "";
+    return fc("/story/projects/" + novelId + "/artifacts" + q);
+  },
+  getArtifact: (novelId, relPath) =>
+    fc("/story/projects/" + novelId + "/artifacts/" + relPath),
+  upsertArtifact: (novelId, payload) =>
+    fc("/story/projects/" + novelId + "/artifacts", {
+      method: "POST",
+      body: payload,
+    }),
+  updateArtifact: (novelId, relPath, payload) =>
+    fc("/story/projects/" + novelId + "/artifacts/" + relPath, {
+      method: "PUT",
+      body: payload,
+    }),
+  deleteArtifact: (novelId, relPath) =>
+    fc("/story/projects/" + novelId + "/artifacts/" + relPath, {
+      method: "DELETE",
+    }),
+
+  // Workflow runner
+  runWorkflow: (novelId, payload) =>
+    fc("/story/projects/" + novelId + "/workflows/run", {
+      method: "POST",
+      body: payload,
+    }),
+};
+
 // ---------------------------------------------------------------------------
 // 兼容层：保留 ``window.xnovel_client`` 全局变量，方便旧脚本/调试使用
 // ---------------------------------------------------------------------------
@@ -248,6 +285,7 @@ if (typeof window !== "undefined") {
     SkillsApi,
     ChatApi,
     GenerationApi,
+    StoryApi,
     getApiBase,
     setApiBase,
     callApi,

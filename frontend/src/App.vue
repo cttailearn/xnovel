@@ -69,6 +69,7 @@
           <HealthPanel v-if="activeTab === 'health'" ref="healthRef" />
           <ModelConfigPanel v-else-if="activeTab === 'models'" />
           <GenerationPanel v-else-if="activeTab === 'generation'" />
+          <StoryPanel v-else-if="activeTab === 'story'" :novel-id="currentNovel?.id" />
           <ExtractionPanel v-else-if="activeTab === 'extraction'" @open-library="onOpenLibrary" />
           <MaterialLibraryPanel v-else-if="activeTab === 'library'" ref="libraryRef" />
           <SkillsPanel v-else-if="activeTab === 'skills'" />
@@ -109,11 +110,13 @@ import ExtractionPanel from "./components/ExtractionPanel.vue";
 import MaterialLibraryPanel from "./components/MaterialLibraryPanel.vue";
 import SkillsPanel from "./components/SkillsPanel.vue";
 import GenerationPanel from "./components/GenerationPanel.vue";
+import StoryPanel from "./components/StoryPanel.vue";
 import ProjectHome from "./components/ProjectHome.vue";
 
 const tabs = [
   { id: "models", label: "小说配置", icon: "⚙", panel: ModelConfigPanel },
   { id: "generation", label: "AI 创作", icon: "✨", panel: GenerationPanel },
+  { id: "story", label: "故事档案", icon: "✎", panel: StoryPanel },
   { id: "extraction", label: "提取模块", icon: "✦", panel: ExtractionPanel },
   { id: "library", label: "素材库", icon: "▤", panel: MaterialLibraryPanel },
   { id: "skills", label: "使用模块", icon: "✧", panel: SkillsPanel },
@@ -148,6 +151,7 @@ const projectTitle = ref("我整个念");
 const projectLabel = computed(() => {
   if (activeTab.value === "models") return "小说配置";
   if (activeTab.value === "generation") return "AI 创作";
+  if (activeTab.value === "story") return "故事档案";
   if (activeTab.value === "extraction") return "提取模块";
   if (activeTab.value === "library") return "素材库";
   if (activeTab.value === "skills") return "使用模块";
@@ -200,6 +204,7 @@ function onSelectNode(node) {
   activeChild.value = null;
   // 点击大纲切换主区 tab
   if (node.id === "generation") activeTab.value = "generation";
+  else if (node.id === "story") activeTab.value = "story";
   else if (node.id === "extraction") activeTab.value = "extraction";
   else if (node.id === "skills") activeTab.value = "skills";
   else if (node.id === "config") activeTab.value = "models";

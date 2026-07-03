@@ -639,10 +639,29 @@ def _resolve_materials(
     explicit = list(payload.material_paths or [])
 
     def _load(novel_id: int, rel_path: str) -> str | None:
+        """素材加载：先 material_files，再 project_artifacts（oh-story 体系）。"""
+        # 1) 老 material_files
         try:
             return read_material(novel_id, rel_path)
         except ExtractionNotFound:
-            return None
+            pass
+        # 2) project_artifacts：精确路径
+        try:
+            from services.story_artifacts import get_artifact
+            art = get_artifact(novel_id, rel_path)
+            return art.content
+        except Exception:
+            pass
+        # 3) project_artifacts：按 basename 兜底（兼容 oh-story 路径命名）
+        try:
+            from services.story_artifacts import list_artifacts
+            base = rel_path.rsplit("/", 1)[-1]
+            for art in list_artifacts(novel_id):
+                if art.rel_path.rsplit("/", 1)[-1] == base:
+                    return art.content
+        except Exception:
+            pass
+        return None
 
     selected: dict[str, str] = {}
     pending = explicit or list(spec.required_files) + list(spec.optional_files)

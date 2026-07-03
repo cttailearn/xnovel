@@ -610,6 +610,8 @@ def _format_sse(snapshot: dict) -> str:
 
 def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
     novel = get_novel(parse_novel(job.novel_id))
+    novel_internal = parse_novel(job.novel_id)
+    model_internal = parse_model(job.model_id) if job.model_id else None
     try:
         text = _read_text(novel)
     except NovelInvalidFile as exc:
@@ -867,6 +869,17 @@ def _run_job_inner(job_id: int, job: ExtractionJobOut) -> None:
     if _is_cancelled(job_id):
         return get_job(job_id)
 
+    # 3.5) 把聚合结果同步到 project_artifacts —— 让 oh-story 的项目级
+    #     "设定/大纲/追踪" 文件体系自动从提取流水线获得增量数据
+    try:
+        _sync_aggregates_to_project_artifacts(novel_internal, aggregates)
+    except Exception as exc:  # noqa: BLE001 - 不影响主流程
+        # 仅记录到日志，不让写库失败导致整个 job 失败
+        import logging as _logging
+        _logging.getLogger("extraction").warning(
+            "project_artifacts 同步失败: %s", exc
+        )
+
     # 4) 写入 MD
     with db_session() as conn:
         _set_job_state(
@@ -1099,6 +1112,160 @@ def _merge_characters(
         item.setdefault("role", "重要配角")
         supporting.append(item)
     return main_char, supporting
+
+
+# ---------------------------------------------------------------------------
+# 内部：把聚合结果同步到 project_artifacts
+# ---------------------------------------------------------------------------
+# oh-story 项目文件体系：设定/题材/世界观/角色/关系, 大纲/节拍/主线, 追踪/伏笔/时间线
+# - source 全部为 ``ai_generated``，自动 version+1
+# - 如果用户已有同路径 manual 文件，**不覆盖**（manual 优先级更高）
+_ARTIFACT_MAP: list[tuple[str, str, str, str]] = [
+    # (aggregate key, rel_path, kind, title)
+    ("overview", "大纲/总览.md", "outline", "全书总览"),
+    ("beat_sheet", "大纲/节拍表.md", "outline", "叙事节拍"),
+    ("protagonist_arc", "大纲/主角弧光.md", "outline", "主角弧光"),
+    ("worldbuilding", "设定/世界观.md", "setting", "世界观"),
+    ("relations", "设定/关系.md", "setting", "人物关系"),
+    ("foreshadowing", "追踪/伏笔.md", "tracking", "伏笔与回收"),
+    ("technique", "追踪/技法库.md", "analysis", "语言技法"),
+]
+
+
+def _format_aggregate_md(title: str, data: Any) -> str:
+    """把聚合 JSON 转成可读 Markdown。"""
+    if not data:
+        return f"# {title}\n\n> 数据为空\n"
+    if isinstance(data, dict) and data.get("_error"):
+        return f"# {title}\n\n> 抽取失败：{data.get('_error')}\n"
+    lines = [f"# {title}\n"]
+    if isinstance(data, dict):
+        skip = {"_error", "_raw"}
+        for k, v in data.items():
+            if k in skip:
+                continue
+            lines.append(f"## {k}\n")
+            if isinstance(v, (dict, list)):
+                lines.append("```json")
+                lines.append(json.dumps(v, ensure_ascii=False, indent=2))
+                lines.append("```\n")
+            else:
+                lines.append(str(v) + "\n")
+    else:
+        # list / 标量
+        lines.append("```json")
+        lines.append(json.dumps(data, ensure_ascii=False, indent=2))
+        lines.append("```\n")
+    return "\n".join(lines)
+
+
+def _format_character_md(role: str, ch: dict[str, Any]) -> str:
+    lines = [f"# {ch.get('name', '未命名')}\n", f"> 角色定位：{role}\n"]
+    for k, v in ch.items():
+        if k in {"name"} or v in (None, "", [], {}):
+            continue
+        lines.append(f"## {k}\n")
+        if isinstance(v, (dict, list)):
+            lines.append("```json")
+            lines.append(json.dumps(v, ensure_ascii=False, indent=2))
+            lines.append("```\n")
+        else:
+            lines.append(str(v) + "\n")
+    return "\n".join(lines)
+
+
+def _sync_aggregates_to_project_artifacts(
+    novel_id: int,
+    aggregates: dict[str, Any],
+) -> int:
+    """把聚合结果写入 project_artifacts。如果已存在 manual 文件则跳过。"""
+    from services.story_artifacts import get_artifact, upsert_artifact
+    from schemas import ProjectArtifactCreate
+
+    count = 0
+    for key, rel, kind, title in _ARTIFACT_MAP:
+        data = aggregates.get(key)
+        if not data:
+            continue
+        # 跳过已有 manual 文件，避免覆盖用户手写内容
+        try:
+            existing = get_artifact(novel_id, rel)
+            if existing.source == "manual":
+                continue
+        except Exception:
+            existing = None
+        upsert_artifact(
+            novel_id,
+            ProjectArtifactCreate(
+                rel_path=rel,
+                kind=kind,
+                title=title,
+                content=_format_aggregate_md(title, data),
+                source="ai_generated",
+            ),
+        )
+        count += 1
+
+    # 主角 → 设定/角色/主角.md
+    mc = aggregates.get("main_character")
+    if isinstance(mc, dict) and mc.get("name"):
+        rel = "设定/角色/主角.md"
+        try:
+            existing = get_artifact(novel_id, rel)
+            if existing.source == "manual":
+                pass
+            else:
+                upsert_artifact(
+                    novel_id,
+                    ProjectArtifactCreate(
+                        rel_path=rel,
+                        kind="setting",
+                        title=str(mc.get("name", "主角")),
+                        content=_format_character_md("主角", mc),
+                        source="ai_generated",
+                    ),
+                )
+                count += 1
+        except Exception:
+            upsert_artifact(
+                novel_id,
+                ProjectArtifactCreate(
+                    rel_path=rel,
+                    kind="setting",
+                    title=str(mc.get("name", "主角")),
+                    content=_format_character_md("主角", mc),
+                    source="ai_generated",
+                ),
+            )
+            count += 1
+
+    # 配角 → 设定/角色/配角.md （合并）
+    supporting = aggregates.get("supporting_characters") or []
+    if supporting:
+        rel = "设定/角色/配角.md"
+        try:
+            existing = get_artifact(novel_id, rel)
+            if existing.source != "manual":
+                parts = [f"# 配角档案（共 {len(supporting)} 人）\n"]
+                for ch in supporting:
+                    if not isinstance(ch, dict):
+                        continue
+                    parts.append("---\n")
+                    parts.append(_format_character_md(ch.get("role", "重要配角"), ch))
+                upsert_artifact(
+                    novel_id,
+                    ProjectArtifactCreate(
+                        rel_path=rel,
+                        kind="setting",
+                        title="配角档案",
+                        content="\n".join(parts),
+                        source="ai_generated",
+                    ),
+                )
+                count += 1
+        except Exception:
+            pass
+    return count
 
 
 # ---------------------------------------------------------------------------
